@@ -66,7 +66,11 @@ fi
 echo "[2/5] Resolving mihomo binary (${DEB_ARCH})..."
 MIHOMO_BIN="${MIHOMO_BIN:-$CACHE_DIR/mihomo}"
 if [ ! -f "$MIHOMO_BIN" ]; then
-  URL="$(curl -fsSL -H 'User-Agent: Cicada-Builder' \
+  CURL_AUTH=()
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    CURL_AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+  URL="$(curl -fsSL -H 'User-Agent: Cicada-Builder' "${CURL_AUTH[@]}" \
     https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
     | python3 -c "
 import sys, json, re

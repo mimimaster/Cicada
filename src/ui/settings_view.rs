@@ -54,8 +54,11 @@ pub enum SettingsAction {
     ClearHistory,
     OpenDataDir,
     OpenOnboarding,
+    CheckForUpdates,
+    OpenUpdateDialog,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     ui: &mut Ui<'_>,
     state: &mut SettingsViewState,
@@ -63,6 +66,8 @@ pub fn render_settings_view(
     custom_fonts: &[CustomFontEntry],
     kernel_state: &KernelState,
     tun_installed: bool,
+    update_checking: bool,
+    available_version: Option<&str>,
     p: Palette,
 ) -> SettingsAction {
     let mut action = SettingsAction::None;
@@ -352,10 +357,39 @@ pub fn render_settings_view(
 
                             hairline_divider(ui, p);
 
+                            setting_row(ui, p, "自动检查更新", |ui| {
+                                let changed = ui
+                                    .segmented(&mut settings.auto_check_updates)
+                                    .small()
+                                    .children(|g| {
+                                        g.item(false, "关闭");
+                                        g.item(true, "开启");
+                                    });
+                                if changed {
+                                    action = SettingsAction::SaveSettings;
+                                }
+                            });
+
+                            hairline_divider(ui, p);
+
                             setting_row(ui, p, "版本", |ui| {
                                 ui.text(format!("Cicada v{}", env!("CARGO_PKG_VERSION")))
                                     .text_sm()
                                     .text_color(p.t2);
+                                if let Some(ver) = available_version {
+                                    if ui
+                                        .button(format!("更新至 v{ver}"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        action = SettingsAction::OpenUpdateDialog;
+                                    }
+                                } else if update_checking {
+                                    let _ = ui.button("检查中").ghost().small().loading(true);
+                                } else if ui.button("检查更新").ghost().small().clicked() {
+                                    action = SettingsAction::CheckForUpdates;
+                                }
                             });
                         });
                     }

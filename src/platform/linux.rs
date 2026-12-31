@@ -523,6 +523,30 @@ pub fn open_path(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("调用 xdg-open 失败: {e}"))
 }
 
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    Command::new("xdg-open")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开链接: {e}"))
+}
+
+pub fn send_system_notification(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-a", "Cicada", "--", title, body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &[]),

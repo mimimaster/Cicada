@@ -31,6 +31,7 @@ use crate::contracts::ThemeMode;
 pub enum TrayEvent {
     TogglePopover,
     ToggleMainWindow,
+    OpenUpdate,
     SetMode(ProxyMode),
     ToggleSystemProxy,
     ToggleTun,
@@ -52,9 +53,9 @@ pub struct TrayStatus {
 pub use macos::{
     apply_system_proxy, apply_window_material, clear_system_proxy, configure_main_window,
     configure_popover_window, copy_text_to_clipboard, disable_autofill, extract_app_icon_png,
-    extract_app_icon_rgba, is_system_proxy_enabled, open_path, release_memory_pressure,
-    set_accessory_activation_policy, set_dock_visible, set_window_appearance, set_window_opacity,
-    titlebar_metrics, MacTray as PlatformTray,
+    extract_app_icon_rgba, is_system_proxy_enabled, open_path, open_url, release_memory_pressure,
+    send_system_notification, set_accessory_activation_policy, set_dock_visible,
+    set_window_appearance, set_window_opacity, titlebar_metrics, MacTray as PlatformTray,
 };
 
 #[cfg(target_os = "macos")]
@@ -67,9 +68,9 @@ pub use tun_macos::{
 pub use windows::{
     apply_system_proxy, apply_window_material, clear_system_proxy, configure_main_window,
     configure_popover_window, copy_text_to_clipboard, disable_autofill, extract_app_icon_png,
-    extract_app_icon_rgba, is_system_proxy_enabled, open_path, release_memory_pressure,
-    set_accessory_activation_policy, set_dock_visible, set_window_appearance, set_window_opacity,
-    titlebar_metrics, WindowsTray as PlatformTray,
+    extract_app_icon_rgba, is_system_proxy_enabled, open_path, open_url, release_memory_pressure,
+    send_system_notification, set_accessory_activation_policy, set_dock_visible,
+    set_window_appearance, set_window_opacity, titlebar_metrics, WindowsTray as PlatformTray,
 };
 
 #[cfg(target_os = "windows")]
@@ -82,9 +83,9 @@ pub use tun_windows::{
 pub use linux::{
     apply_system_proxy, apply_window_material, clear_system_proxy, configure_main_window,
     configure_popover_window, copy_text_to_clipboard, disable_autofill, extract_app_icon_png,
-    extract_app_icon_rgba, is_system_proxy_enabled, open_path, release_memory_pressure,
-    set_accessory_activation_policy, set_dock_visible, set_window_appearance, set_window_opacity,
-    titlebar_metrics, LinuxTray as PlatformTray,
+    extract_app_icon_rgba, is_system_proxy_enabled, open_path, open_url, release_memory_pressure,
+    send_system_notification, set_accessory_activation_policy, set_dock_visible,
+    set_window_appearance, set_window_opacity, titlebar_metrics, LinuxTray as PlatformTray,
 };
 
 #[cfg(target_os = "linux")]
@@ -192,6 +193,14 @@ pub fn extract_app_icon_png(_app_path: &str, _size_px: u32) -> Option<Vec<u8>> {
 pub fn open_path(_path: &Path) -> Result<(), String> {
     Err("当前平台暂未实现打开文件".to_string())
 }
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn open_url(_url: &str) -> Result<(), String> {
+    Err("当前平台暂未实现打开链接".to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn send_system_notification(_title: &str, _body: &str) {}
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {

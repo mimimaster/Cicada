@@ -34,9 +34,9 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON,
-    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGetFileInfoW, ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
+    NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -55,6 +55,7 @@ use crate::platform::{TrayEvent, TrayStatus};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_SYNC: u32 = WM_APP + 2;
+const WM_TRAY_NOTIFY: u32 = WM_APP + 3;
 const TRAY_ICON_UID: u32 = 0xC1CA;
 
 const CMD_TOGGLE_WINDOW: u32 = 1001;
@@ -70,6 +71,7 @@ const CF_UNICODETEXT: u32 = 13;
 struct TrayShared {
     events: Mutex<Vec<TrayEvent>>,
     status: Mutex<TrayStatus>,
+    pending_notification: Mutex<Option<(String, String)>>,
     waker: Waker,
     hwnd: AtomicIsize,
     taskbar_created_msg: AtomicU32,
@@ -89,6 +91,7 @@ impl WindowsTray {
         let shared = Arc::new(TrayShared {
             events: Mutex::new(Vec::new()),
             status: Mutex::new(status.clone()),
+            pending_notification: Mutex::new(None),
             waker,
             hwnd: AtomicIsize::new(0),
             taskbar_created_msg: AtomicU32::new(0),
@@ -265,6 +268,19 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             0
         }
+        WM_TRAY_NOTIFY => {
+            if let Some(ref sh) = shared {
+                if let Some((title, body)) = sh
+                    .pending_notification
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    show_tray_notification(hwnd, &title, &body);
+                }
+            }
+            0
+        }
         WM_TRAY_CALLBACK => {
             let ev = (lparam & 0xFFFF) as u32;
             match ev {
@@ -281,6 +297,11 @@ unsafe extern "system" fn tray_wnd_proc(
                 WM_RBUTTONUP => {
                     if let Some(ref sh) = shared {
                         show_tray_context_menu(hwnd, sh);
+                    }
+                }
+                NIN_BALLOONUSERCLICK => {
+                    if let Some(ref sh) = shared {
+                        push_tray_event(sh, TrayEvent::OpenUpdate);
                     }
                 }
                 _ => {}
@@ -420,6 +441,43 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     nid.hWnd = hwnd;
     nid.uID = TRAY_ICON_UID;
     Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_tray_notification(hwnd: HWND, title: &str, body: &str) {
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_UID;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+
+    for (dst, src) in nid
+        .szInfoTitle
+        .iter_mut()
+        .zip(title.encode_utf16().take(63))
+    {
+        *dst = src;
+    }
+    for (dst, src) in nid.szInfo.iter_mut().zip(body.encode_utf16().take(255)) {
+        *dst = src;
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+pub fn send_system_notification(title: &str, body: &str) {
+    let shared = TRAY_SHARED.lock().ok().and_then(|g| g.clone());
+    let Some(sh) = shared else {
+        return;
+    };
+    if let Ok(mut slot) = sh.pending_notification.lock() {
+        *slot = Some((title.to_string(), body.to_string()));
+    }
+    let hwnd = sh.hwnd.load(Ordering::Acquire) as HWND;
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, WM_TRAY_NOTIFY, 0, 0);
+        }
+    }
 }
 
 fn is_windows_taskbar_dark() -> bool {
@@ -959,6 +1017,30 @@ pub fn open_path(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("无法打开 {} (code {rc})", path.display()))
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    let op = to_wide_null("open");
+    let target = to_wide_null(trimmed);
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("无法打开链接 (code {rc})"))
     }
 }
 

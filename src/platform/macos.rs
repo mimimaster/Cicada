@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
@@ -234,6 +234,40 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     } else {
         Err(format!("无法打开 {} (code {rc})", path.display()))
     }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    Command::new("open")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开链接: {e}"))
+}
+
+pub fn send_system_notification(title: &str, body: &str) {
+    let esc = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], " ")
+    };
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        esc(body),
+        esc(title)
+    );
+    let _ = Command::new("osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {

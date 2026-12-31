@@ -186,11 +186,56 @@ pub fn render_onboarding_view(
                                 .h(top_h)
                                 .pr(16.0)
                                 .items_center()
-                                .justify_end(),
+                                .justify_end()
+                                .gap(8.0),
                         )
+                        .drag_window()
                         .children(|ui| {
                             if ui.button("跳过").ghost().small().clicked() && !state.busy {
                                 action = OnboardingAction::Skip;
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                if ui
+                                    .button("最小化")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Minus)
+                                    .icon_only()
+                                    .tooltip("最小化")
+                                    .clicked()
+                                {
+                                    ui.minimize_window();
+                                }
+                                let maximized = ui.window_maximized();
+                                let max_icon = if maximized {
+                                    IconName::WindowRestore
+                                } else {
+                                    IconName::WindowMaximize
+                                };
+                                if ui
+                                    .button(if maximized { "还原" } else { "最大化" })
+                                    .ghost()
+                                    .small()
+                                    .icon(max_icon)
+                                    .icon_only()
+                                    .maximize_button()
+                                    .tooltip(if maximized { "还原" } else { "最大化" })
+                                    .clicked()
+                                {
+                                    ui.set_window_maximized(!maximized);
+                                }
+                                if ui
+                                    .button("关闭")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .tooltip("关闭窗口")
+                                    .clicked()
+                                {
+                                    ui.close_window();
+                                }
                             }
                         });
 
@@ -263,6 +308,7 @@ fn render_left_rail(
             // Reserve exact traffic-light safe zone
             ui.row()
                 .style(Style::row().w_fill().h(top_h))
+                .drag_window()
                 .children(|_| {});
 
             // Centered hero icon + wordmark + minimal 3-step rail

@@ -53,7 +53,11 @@ if (-not $MihomoPath -or -not (Test-Path $MihomoPath)) {
         $MihomoPath = $cachedMihomo
     } else {
         Write-Host "  Fetching latest Mihomo Windows amd64 release..."
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" -Headers @{ "User-Agent" = "Cicada-Builder" }
+        $headers = @{ "User-Agent" = "Cicada-Builder" }
+        if ($env:GITHUB_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+        }
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" -Headers $headers
         $asset = $rel.assets | Where-Object { $_.name -match '^mihomo-windows-amd64-compatible-v.*\.zip$' } | Select-Object -First 1
         if (-not $asset) {
             $asset = $rel.assets | Where-Object { $_.name -match '^mihomo-windows-amd64-v.*\.zip$' } | Select-Object -First 1

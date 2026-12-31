@@ -38,6 +38,8 @@ pub struct AppSettings {
     pub ui_font: Option<String>,
     pub mono_font: Option<String>,
     pub onboarding_completed: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
     pub external_controller_override: Option<String>,
     pub external_secret_override: Option<String>,
 }
@@ -64,6 +66,8 @@ impl Default for AppSettings {
             ui_font: None,
             mono_font: None,
             onboarding_completed: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
             external_controller_override: None,
             external_secret_override: None,
         }

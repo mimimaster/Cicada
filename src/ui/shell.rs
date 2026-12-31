@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpui::raw_window_handle::HasWindowHandle;
-use cpui::{App, AppControl, Bitmap, Key, Options, Shortcut, Style, Tone, Ui, Waker, Window};
+use cpui::{
+    App, AppControl, Bitmap, Key, Options, Scrollbar, Shortcut, Style, Tone, Ui, Waker, Window,
+};
 use cpui_icons::IconName;
 
 use crate::config::profiles::{fetch_and_write_subscription, refresh_and_write_profile};
@@ -16,9 +18,9 @@ use crate::config::{
     import_local_yaml_file, inspect_clash_dir, validate_runtime_config, ProfileStore,
 };
 use crate::contracts::{
-    default_data_dir, format_rate, now_unix_secs, AppDetailData, AppRankingRow, ClashClientKind,
-    CustomFontEntry, DelayStatus, KernelState, LiveRates, PanelStyle, ProfileEntry,
-    ProxiesSnapshot, ProxyMode, TimelineData, VergeImportReport, APP_ID, APP_NAME,
+    default_data_dir, format_bytes, format_rate, now_unix_secs, AppDetailData, AppRankingRow,
+    ClashClientKind, CustomFontEntry, DelayStatus, KernelState, LiveRates, PanelStyle,
+    ProfileEntry, ProxiesSnapshot, ProxyMode, TimelineData, VergeImportReport, APP_ID, APP_NAME,
 };
 use crate::mihomo::lifecycle::{
     detect_or_start_kernel_lazy, find_mihomo_binary, wait_for_cicada_socket, DetectedKernel,
@@ -57,8 +59,13 @@ use crate::ui::theme::{
 };
 use crate::ui::traffic_view::{render_traffic_view, TrafficAction, TrafficViewState};
 use crate::ui::widgets::{cicada_mark, hairline_divider, status_dot};
+use crate::updater::{
+    apply_prepared_update, check_latest_release, download_and_prepare_update, InstallOutcome,
+    UpdateCheckOutcome, UpdateRelease, CURRENT_VERSION, UPDATE_CHECK_STARTUP_DELAY_SECS,
+};
 
 const POPOVER_WINDOW_KEY: &str = "tray_popover";
+const UPDATE_DIALOG_KEY: &str = "cicada-update";
 const DELAY_TEST_CONCURRENCY: usize = 8;
 const BG_THREAD_STACK_BYTES: usize = 256 * 1024;
 const OPACITY_SAVE_DEBOUNCE_MS: u64 = 250;
@@ -139,6 +146,29 @@ enum BgMessage {
     },
     Toast(String),
     ConfigState(ProxyMode, bool),
+    RunStartupUpdateCheck,
+    UpdateChecked {
+        manual: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateInstallStage,
+    UpdateInstallFinished(Result<InstallOutcome, String>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct UpdateUiState {
+    checking: bool,
+    checked_once: bool,
+    available: Option<UpdateRelease>,
+    downloading: bool,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    installing: bool,
+    error: Option<String>,
 }
 
 pub struct CicadaApp {
@@ -201,6 +231,8 @@ pub struct CicadaApp {
     last_tray_connected: Option<bool>,
     last_tray_update: Instant,
     pending_toast: Option<(String, Tone)>,
+    update_state: UpdateUiState,
+    pending_open_update_dialog: bool,
 
     // Per-view states
     onboarding_active: bool,
@@ -298,6 +330,8 @@ impl CicadaApp {
             last_tray_connected: None,
             last_tray_update: Instant::now() - Duration::from_secs(10),
             pending_toast: None,
+            update_state: UpdateUiState::default(),
+            pending_open_update_dialog: false,
             onboarding_active,
             onboarding_state,
             traffic_state: TrafficViewState::default(),
@@ -326,13 +360,19 @@ impl CicadaApp {
         let mut opts = Options::new(APP_NAME)
             .size(MAIN_WIDTH, MAIN_HEIGHT)
             .min_size(MAIN_MIN_WIDTH, MAIN_MIN_HEIGHT)
-            .integrated_title_bar(true)
             .transparent(is_glass)
             .focused(true)
             .themes(light, dark);
+        #[cfg(target_os = "macos")]
+        {
+            opts = opts.integrated_title_bar(true);
+        }
         #[cfg(not(target_os = "macos"))]
-        if let Some(icon) = app_window_icon() {
-            opts = opts.icon(icon);
+        {
+            opts = opts.decorations(false);
+            if let Some(icon) = app_window_icon() {
+                opts = opts.icon(icon);
+            }
         }
         opts
     }
@@ -364,6 +404,86 @@ impl CicadaApp {
 
         let status = self.current_tray_status();
         self.tray = PlatformTray::install(self.waker.clone(), &status).ok();
+
+        if self.settings.auto_check_updates {
+            let tx = self.bg_tx.clone();
+            let waker = self.waker.clone();
+            spawn_bg("cicada-upd-timer", move || {
+                thread::sleep(Duration::from_secs(UPDATE_CHECK_STARTUP_DELAY_SECS));
+                let _ = tx.send(BgMessage::RunStartupUpdateCheck);
+                waker.wake();
+            });
+        }
+    }
+
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.update_state.checking {
+            return;
+        }
+        self.update_state.checking = true;
+        self.update_state.checked_once = true;
+        self.update_state.error = None;
+        let proxy_port = self
+            .kernel_state
+            .is_connected()
+            .then_some(self.settings.mixed_port);
+        let tx = self.bg_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("cicada-updater".to_string())
+            .spawn(move || {
+                let result = check_latest_release(proxy_port);
+                let _ = tx.send(BgMessage::UpdateChecked { manual, result });
+                waker.wake();
+            });
+    }
+
+    fn spawn_download_and_install_update(&mut self) {
+        if self.update_state.downloading || self.update_state.installing {
+            return;
+        }
+        let Some(release) = self.update_state.available.clone() else {
+            return;
+        };
+        self.update_state.downloading = true;
+        self.update_state.installing = false;
+        self.update_state.downloaded_bytes = 0;
+        self.update_state.total_bytes = release.asset.as_ref().map(|a| a.size).unwrap_or(0);
+        self.update_state.error = None;
+
+        let data_dir = self.data_dir.clone();
+        let proxy_port = self
+            .kernel_state
+            .is_connected()
+            .then_some(self.settings.mixed_port);
+        let tx = self.bg_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("cicada-upd-dl".to_string())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let waker_prog = waker.clone();
+                let prepared = download_and_prepare_update(
+                    &release,
+                    &data_dir,
+                    proxy_port,
+                    |downloaded, total| {
+                        let _ = tx_prog
+                            .send(BgMessage::UpdateDownloadProgress { downloaded, total });
+                        waker_prog.wake();
+                    },
+                );
+                let result = match prepared {
+                    Ok(pkg) => {
+                        let _ = tx.send(BgMessage::UpdateInstallStage);
+                        waker.wake();
+                        apply_prepared_update(&pkg)
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(BgMessage::UpdateInstallFinished(result));
+                waker.wake();
+            });
     }
 
     fn set_dock_visible(&mut self, visible: bool) {
@@ -1108,6 +1228,11 @@ impl CicadaApp {
                         self.open_main_window(app);
                     }
                 }
+                TrayEvent::OpenUpdate => {
+                    self.close_popover(Some(app));
+                    self.pending_open_update_dialog = true;
+                    self.open_main_window(app);
+                }
                 TrayEvent::SetMode(m) => self.set_mode(m),
                 TrayEvent::ToggleSystemProxy => self.toggle_system_proxy(!self.sys_proxy),
                 TrayEvent::ToggleTun => self.toggle_tun(!self.tun_enabled),
@@ -1341,6 +1466,81 @@ impl CicadaApp {
                     self.mode = mode;
                     self.tun_enabled = tun;
                     self.refresh_tray();
+                }
+                BgMessage::RunStartupUpdateCheck => {
+                    if self.settings.auto_check_updates
+                        && !self.update_state.checked_once
+                        && !self.update_state.checking
+                    {
+                        self.spawn_update_check(false);
+                    }
+                }
+                BgMessage::UpdateChecked { manual, result } => {
+                    self.update_state.checking = false;
+                    match result {
+                        Ok(UpdateCheckOutcome::Available(release)) => {
+                            let is_skipped = !manual
+                                && self.settings.skipped_update_version.as_deref()
+                                    == Some(release.version.as_str());
+                            let ver = release.version.clone();
+                            self.update_state.available = Some(release);
+                            self.update_state.error = None;
+                            if !is_skipped {
+                                if manual {
+                                    self.pending_open_update_dialog = true;
+                                } else {
+                                    platform::send_system_notification(
+                                        "Cicada 有新版本可用",
+                                        &format!("v{ver} 已发布，点击查看并更新"),
+                                    );
+                                    if self.window_open {
+                                        self.show_toast(format!("发现新版本 v{ver}"));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                            self.update_state.available = None;
+                            self.update_state.error = None;
+                            if manual {
+                                self.show_toast_tone(
+                                    format!("当前已是最新版本 v{CURRENT_VERSION}"),
+                                    Tone::Success,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.update_state.error = Some(err.clone());
+                            if manual {
+                                self.show_toast_tone(err, Tone::Danger);
+                            }
+                        }
+                    }
+                }
+                BgMessage::UpdateDownloadProgress { downloaded, total } => {
+                    self.update_state.downloaded_bytes = downloaded;
+                    self.update_state.total_bytes = total;
+                }
+                BgMessage::UpdateInstallStage => {
+                    self.update_state.downloading = false;
+                    self.update_state.installing = true;
+                }
+                BgMessage::UpdateInstallFinished(result) => {
+                    self.update_state.downloading = false;
+                    self.update_state.installing = false;
+                    match result {
+                        Ok(InstallOutcome::Restarting) => {
+                            self.pending_quit = true;
+                            self.waker.wake();
+                        }
+                        Ok(InstallOutcome::OpenedInstaller(msg)) => {
+                            self.show_toast_tone(msg, Tone::Success);
+                        }
+                        Err(err) => {
+                            self.update_state.error = Some(err.clone());
+                            self.show_toast_tone(err, Tone::Danger);
+                        }
+                    }
                 }
             }
         }
@@ -2005,6 +2205,39 @@ impl CicadaApp {
                                     .text_color(p.t3);
                                 }
 
+                                if let Some(ref rel) = self.update_state.available {
+                                    let skipped = self.settings.skipped_update_version.as_deref()
+                                        == Some(rel.version.as_str());
+                                    if !skipped
+                                        || self.update_state.downloading
+                                        || self.update_state.installing
+                                    {
+                                        let (label, icon) = if self.update_state.installing {
+                                            ("安装中".to_string(), IconName::Download)
+                                        } else if self.update_state.downloading {
+                                            let pct = if self.update_state.total_bytes > 0 {
+                                                ((self.update_state.downloaded_bytes * 100)
+                                                    / self.update_state.total_bytes)
+                                                    .min(100)
+                                            } else {
+                                                0
+                                            };
+                                            (format!("{pct}%"), IconName::Download)
+                                        } else {
+                                            (format!("v{}", rel.version), IconName::ArrowUp)
+                                        };
+                                        if ui
+                                            .button(label)
+                                            .small()
+                                            .icon(icon)
+                                            .tooltip(format!("发现新版本 v{}", rel.version))
+                                            .clicked()
+                                        {
+                                            ui.open_dialog(UPDATE_DIALOG_KEY);
+                                        }
+                                    }
+                                }
+
                                 if ui
                                     .button("")
                                     .ghost()
@@ -2262,6 +2495,12 @@ impl CicadaApp {
                     }
                     NavTab::Settings => {
                         let tun_installed = self.cached_tun_installed;
+                        let update_checking = self.update_state.checking;
+                        let available_ver = self
+                            .update_state
+                            .available
+                            .as_ref()
+                            .map(|r| r.version.clone());
                         match render_settings_view(
                             ui,
                             &mut self.settings_state,
@@ -2269,6 +2508,8 @@ impl CicadaApp {
                             &self.custom_fonts,
                             &self.kernel_state,
                             tun_installed,
+                            update_checking,
+                            available_ver.as_deref(),
                             p,
                         ) {
                             SettingsAction::None => {}
@@ -2386,11 +2627,19 @@ impl CicadaApp {
                                 );
                                 self.onboarding_active = true;
                             }
+                            SettingsAction::CheckForUpdates => {
+                                self.spawn_update_check(true);
+                            }
+                            SettingsAction::OpenUpdateDialog => {
+                                ui.open_dialog(UPDATE_DIALOG_KEY);
+                            }
                         }
                     }
                 }
             });
         });
+
+        self.render_update_dialog(ui, p);
 
         if self.tab != prev_tab {
             self.sync_collector_ui_mode();
@@ -2405,6 +2654,151 @@ impl CicadaApp {
                 }
                 NavTab::Connections => {}
             }
+        }
+    }
+
+    fn render_update_dialog(&mut self, ui: &mut Ui<'_>, p: crate::ui::theme::Palette) {
+        if self.pending_open_update_dialog {
+            self.pending_open_update_dialog = false;
+            if self.update_state.available.is_some() {
+                ui.open_dialog(UPDATE_DIALOG_KEY);
+            }
+        }
+
+        let Some(release) = self.update_state.available.clone() else {
+            return;
+        };
+
+        let busy = self.update_state.downloading || self.update_state.installing;
+        let downloaded = self.update_state.downloaded_bytes;
+        let total = self.update_state.total_bytes;
+        let err_text = self.update_state.error.clone();
+
+        let mut start_install = false;
+        let mut open_release_page = false;
+        let mut skip_version = false;
+
+        ui.dialog(UPDATE_DIALOG_KEY)
+            .title(format!("发现新版本 v{}", release.version))
+            .children(|ui| {
+                ui.column()
+                    .style(Style::column().w(380.0).gap(12.0))
+                    .children(|ui| {
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().justify_between().gap(8.0))
+                            .children(|ui| {
+                                ui.text(format!("v{CURRENT_VERSION} → v{}", release.version))
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(p.t1);
+                                if let Some(ref asset) = release.asset {
+                                    if asset.size > 0 {
+                                        ui.text(format_bytes(asset.size))
+                                            .text_sm()
+                                            .text_color(p.t3);
+                                    }
+                                }
+                            });
+
+                        if !release.notes.is_empty() {
+                            ui.column()
+                                .style(
+                                    Style::column()
+                                        .w_fill()
+                                        .h(160.0)
+                                        .rounded(8.0)
+                                        .bg(p.s1),
+                                )
+                                .children(|ui| {
+                                    ui.scroll()
+                                        .fill()
+                                        .scrollbar(Scrollbar::Hover)
+                                        .children(|ui| {
+                                            ui.column()
+                                                .style(Style::column().w_fill().p(10.0))
+                                                .children(|ui| {
+                                                    ui.text(&release.notes)
+                                                        .text_sm()
+                                                        .text_color(p.t2);
+                                                });
+                                        });
+                                });
+                        }
+
+                        if self.update_state.downloading {
+                            let frac = if total > 0 {
+                                Some((downloaded as f64 / total as f64).clamp(0.0, 1.0))
+                            } else {
+                                None
+                            };
+                            ui.progress(frac);
+                            let prog_label = if total > 0 {
+                                format!(
+                                    "正在下载 {} / {}",
+                                    format_bytes(downloaded),
+                                    format_bytes(total)
+                                )
+                            } else {
+                                format!("正在下载 {}", format_bytes(downloaded))
+                            };
+                            ui.text(prog_label).text_sm().text_color(p.t2);
+                        } else if self.update_state.installing {
+                            ui.progress(None);
+                            ui.text("正在校验并安装，即将自动重启...")
+                                .text_sm()
+                                .text_color(p.t2);
+                        }
+
+                        if let Some(ref err) = err_text {
+                            ui.text(err).text_sm().text_color(p.danger);
+                        }
+
+                        ui.row()
+                            .style(Style::row().w_fill().items_center().gap(8.0).pt(4.0))
+                            .children(|ui| {
+                                if !busy && ui.button("跳过此版本").ghost().small().clicked() {
+                                    skip_version = true;
+                                    ui.close_dialog(UPDATE_DIALOG_KEY);
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("发布页")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .clicked()
+                                {
+                                    open_release_page = true;
+                                }
+                                if release.asset.is_some() {
+                                    if ui
+                                        .button(if busy { "更新中" } else { "立即更新" })
+                                        .primary()
+                                        .small()
+                                        .loading(busy)
+                                        .clicked()
+                                    {
+                                        start_install = true;
+                                    }
+                                } else if ui.button("前往下载").primary().small().clicked() {
+                                    open_release_page = true;
+                                }
+                            });
+                    });
+            });
+
+        if skip_version {
+            self.update_state.error = None;
+            self.settings.skipped_update_version = Some(release.version);
+            let _ = self.settings.save(&self.data_dir);
+        }
+        if open_release_page {
+            if let Err(err) = platform::open_url(&release.html_url) {
+                self.show_toast_tone(err, Tone::Danger);
+            }
+        }
+        if start_install {
+            self.spawn_download_and_install_update();
         }
     }
 }
@@ -2510,13 +2904,19 @@ pub fn run_app() -> Result<(), cpui::Error> {
     #[allow(unused_mut)]
     let mut options = Options::new(APP_NAME)
         .app_id(APP_ID)
-        .integrated_title_bar(true)
         .transparent(is_glass)
         .themes(light, dark)
         .fonts(font_set);
+    #[cfg(target_os = "macos")]
+    {
+        options = options.integrated_title_bar(true);
+    }
     #[cfg(not(target_os = "macos"))]
-    if let Some(icon) = app_window_icon() {
-        options = options.icon(icon);
+    {
+        options = options.decorations(false);
+        if let Some(icon) = app_window_icon() {
+            options = options.icon(icon);
+        }
     }
 
     cpui::run_in_background(options, app)
