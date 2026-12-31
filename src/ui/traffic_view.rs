@@ -617,13 +617,20 @@ fn render_app_ranking_panel(
                                                             }
                                                         }
 
-                                                        ui.text(format_bytes_compact(
-                                                            row.total_bytes(),
+                                                        ui.text(format!(
+                                                            "↑{}",
+                                                            format_bytes_compact(row.up_bytes)
                                                         ))
                                                         .text_sm()
-                                                        .font_medium()
                                                         .tabular_nums(true)
-                                                        .text_color(p.t1);
+                                                        .text_color(p.up);
+                                                        ui.text(format!(
+                                                            "↓{}",
+                                                            format_bytes_compact(row.down_bytes)
+                                                        ))
+                                                        .text_sm()
+                                                        .tabular_nums(true)
+                                                        .text_color(p.down);
                                                     });
                                             });
 
