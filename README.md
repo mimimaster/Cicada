@@ -8,9 +8,36 @@
 
 <p align="center"><a href="https://github.com/mimimaster/Cicada/releases"><img src="https://img.shields.io/github/v/release/mimimaster/Cicada?color=4b5563&label=Release" alt="Release" height="20" /></a> <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9" alt="Platforms" height="20" /> <img src="https://img.shields.io/badge/Stack-Rust%20%7C%20CPUI%20%7C%20Mihomo-f59e0b" alt="Stack" height="20" /> <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License" height="20" /></a></p>
 
-<p align="center"><a href="https://github.com/mimimaster/Cicada/releases"><b>下载</b></a> · <a href="#核心特性"><b>特性</b></a> · <a href="#快速使用"><b>使用</b></a> · <a href="#本地构建"><b>构建</b></a></p>
+<p align="center"><a href="https://github.com/mimimaster/Cicada/releases"><b>下载</b></a> · <a href="#界面预览"><b>预览</b></a> · <a href="#核心特性"><b>特性</b></a> · <a href="#快速使用"><b>使用</b></a> · <a href="#本地构建"><b>构建</b></a></p>
 
 </div>
+
+---
+
+## 界面预览
+
+> 以下界面使用脱敏演示数据截取（macOS 原生渲染）。
+
+![Cicada 流量记录（浅色 · 曲线与域名明细）](./assets/screenshots/traffic-overview.png)
+
+<p align="center"><sub>流量记录 · 24h 曲线趋势、分应用占比与域名 / 规则明细（浅色）</sub></p>
+
+![Cicada 流量记录（深色 · 柱图时段下钻与节点规则）](./assets/screenshots/traffic-routes-dark.png)
+
+<p align="center"><sub>流量记录 · 柱图峰值时段下钻（所选时段）与节点规则分布（深色）</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="./assets/screenshots/proxies.png"><img src="./assets/screenshots/proxies.png" alt="Cicada 代理节点与并发测速" /></a><br />
+      <sub>代理节点 · 自动识别国旗、协议徽章与延迟/超时状态</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="./assets/screenshots/connections.png"><img src="./assets/screenshots/connections.png" alt="Cicada 实时连接" /></a><br />
+      <sub>实时连接 · 按应用归因、出口节点与命中规则</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
