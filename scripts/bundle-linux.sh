@@ -35,7 +35,7 @@ case "$REQ_ARCH" in
     ;;
 esac
 
-VERSION="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+VERSION="$(awk -F '"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
 DIST_DIR="$ROOT/dist"
 CACHE_DIR="$DIST_DIR/.cache-linux-$DEB_ARCH"
 mkdir -p "$DIST_DIR" "$CACHE_DIR"

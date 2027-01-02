@@ -11,7 +11,7 @@ Set-Location $Root
 
 if (-not $Version) {
     $cargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
-    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+    if ($cargoToml -match '(?ms)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
         $Version = "0.1.0"

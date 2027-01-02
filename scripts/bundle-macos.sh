@@ -6,7 +6,7 @@ cd "${ROOT_DIR}"
 
 APP_NAME="Cicada"
 BUNDLE_ID="app.cicada.desktop"
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(awk -F '"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
 VERSION="${VERSION:-0.1.0}"
 ARCH="$(uname -m)"
 
