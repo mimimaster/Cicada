@@ -36,7 +36,7 @@ fs2 = "0.4"
 
 [package]
 name = "cicada"
-version = "0.1.2"
+version = "0.1.3"
 description = "Cicada — ultra-lightweight native Rust + CPUI proxy client and per-app historical traffic ledger"
 license = "GPL-3.0-only"
 edition = "2021"
