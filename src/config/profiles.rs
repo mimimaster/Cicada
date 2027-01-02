@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -49,6 +51,19 @@ impl ProfileStore {
 
     pub fn runtime_config_path(&self) -> PathBuf {
         self.data_dir.join(RUNTIME_FILE)
+    }
+
+    /// Keep the service's boot configuration in sync even if the original profile is gone.
+    pub fn update_runtime_tun(&self, enabled: bool) -> Result<Value, String> {
+        let path = self.runtime_config_path();
+        let raw = fs::read_to_string(&path).map_err(|e| format!("读取运行配置失败: {e}"))?;
+        let mut doc: Mapping = serde_yaml::from_str(&raw).map_err(|e| e.to_string())?;
+        configure_tun(&mut doc, enabled);
+        let yaml = serde_yaml::to_string(&doc).map_err(|e| e.to_string())?;
+        if raw != yaml {
+            self.write_runtime_config(&yaml)?;
+        }
+        Ok(doc.remove("tun").unwrap_or_default())
     }
 
     pub fn ensure_override_file(&self) -> Result<PathBuf, String> {
@@ -223,13 +238,18 @@ impl ProfileStore {
             override_raw.as_deref(),
             settings.mixed_port,
             settings.find_process_always,
-            settings.tun_enabled,
+            settings.effective_tun(),
         )?;
+        self.write_runtime_config(&merged)
+    }
+
+    fn write_runtime_config(&self, yaml: &str) -> Result<PathBuf, String> {
         let out_path = self.runtime_config_path();
         ensure_private_dir(&self.data_dir)?;
-        fs::write(&out_path, merged.as_bytes())
-            .map_err(|e| format!("写入 runtime.yaml 失败: {e}"))?;
-        set_private_file(&out_path);
+        let tmp = out_path.with_extension("yaml.tmp");
+        fs::write(&tmp, yaml.as_bytes()).map_err(|e| format!("写入 runtime.yaml 失败: {e}"))?;
+        set_private_file(&tmp);
+        fs::rename(tmp, &out_path).map_err(|e| format!("保存 runtime.yaml 失败: {e}"))?;
         Ok(out_path)
     }
 }
@@ -287,6 +307,12 @@ pub fn merge_mihomo_yaml(
         ),
     );
 
+    configure_tun(&mut doc, tun_enabled);
+    serde_yaml::to_string(&Value::Mapping(doc))
+        .map_err(|e| format!("序列化 runtime.yaml 失败: {e}"))
+}
+
+fn configure_tun(doc: &mut Mapping, tun_enabled: bool) {
     if let Some(tun_map) = doc
         .get_mut(Value::String("tun".to_string()))
         .and_then(Value::as_mapping_mut)
@@ -320,9 +346,48 @@ pub fn merge_mihomo_yaml(
         );
         doc.insert(Value::String("tun".to_string()), Value::Mapping(tun_map));
     }
+    if tun_enabled {
+        exclude_proxy_servers(doc);
+    }
+}
 
-    serde_yaml::to_string(&Value::Mapping(doc))
-        .map_err(|e| format!("序列化 runtime.yaml 失败: {e}"))
+/// Keep transport packets to literal proxy addresses out of the TUN ingress.
+fn exclude_proxy_servers(doc: &mut Mapping) {
+    let servers: Vec<_> = doc
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|proxy| proxy.get("server")?.as_str()?.parse::<IpAddr>().ok())
+        .map(|ip| match ip {
+            IpAddr::V4(ip) => format!("{ip}/{}", u32::BITS),
+            IpAddr::V6(ip) => format!("{ip}/{}", u128::BITS),
+        })
+        .collect();
+    if servers.is_empty() {
+        return;
+    }
+    let Some(tun) = doc.get_mut("tun").and_then(Value::as_mapping_mut) else {
+        return;
+    };
+    let Some(routes) = tun
+        .entry(Value::String("route-exclude-address".into()))
+        .or_insert_with(|| Value::Sequence(Vec::new()))
+        .as_sequence_mut()
+    else {
+        return;
+    };
+    let mut seen: HashSet<_> = routes
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    routes.extend(
+        servers
+            .into_iter()
+            .filter(|cidr| seen.insert(cidr.clone()))
+            .map(Value::String),
+    );
 }
 
 fn apply_override(base: &mut Mapping, ov: Mapping) {
@@ -508,6 +573,66 @@ mod tests {
         assert_eq!(parsed_on["tun"]["enable"], true);
         assert_eq!(parsed_on["tun"]["stack"], "gvisor");
         assert_eq!(parsed_on["tun"]["exclude-interface"][0], "utun4");
+    }
+
+    #[test]
+    fn master_off_overrides_legacy_tun_and_resumes_with_routes() {
+        let dir = std::env::temp_dir().join(format!(
+            "cicada-tun-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut store = ProfileStore::load(&dir);
+        let legacy = "tun: {enable: true, stack: gvisor}\nproxies: [{server: 192.0.2.1}]\n";
+        let profile = store
+            .add_local_entry("local".into(), "local".into(), None, legacy, None)
+            .unwrap();
+        let settings = AppSettings {
+            system_proxy_enabled: false,
+            tun_enabled: true,
+            ..Default::default()
+        };
+        let runtime = store.build_runtime_config(&profile.id, &settings).unwrap();
+        let read =
+            || serde_yaml::from_str::<Value>(&fs::read_to_string(&runtime).unwrap()).unwrap();
+        assert_eq!(read()["tun"]["enable"], false);
+        fs::write(&runtime, legacy).unwrap();
+        store.update_runtime_tun(false).unwrap();
+        assert_eq!(read()["tun"]["enable"], false);
+        let tun = store.update_runtime_tun(true).unwrap();
+        assert_eq!(tun["enable"], true);
+        assert_eq!(tun["stack"], "gvisor");
+        assert_eq!(tun["route-exclude-address"][0], "192.0.2.1/32");
+        assert_eq!(read()["tun"], tun);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tun_excludes_literal_node_addresses_after_merging_overrides() {
+        let base = r#"
+tun:
+  route-exclude-address: [10.0.0.0/8, 192.0.2.1/32]
+proxies:
+  - {server: 192.0.2.1}
+  - {server: 192.0.2.2}
+  - {server: 192.0.2.2}
+  - {server: example.com}
+"#;
+        let append = "append-proxies: [{server: '2001:db8::1'}]";
+        let on = merge_mihomo_yaml(base, Some(append), 7897, true, true).unwrap();
+        let mut doc: Mapping = serde_yaml::from_str(&on).unwrap();
+        configure_tun(&mut doc, true);
+        let routes = doc["tun"]["route-exclude-address"].as_sequence().unwrap();
+        assert_eq!(
+            routes,
+            &[
+                "10.0.0.0/8",
+                "192.0.2.1/32",
+                "192.0.2.2/32",
+                "2001:db8::1/128"
+            ]
+        );
     }
 
     #[test]

@@ -113,6 +113,25 @@ enum SettingsSubNav {
     General,
 }
 
+fn suspend_tun(
+    endpoint: Option<ControllerEndpoint>,
+    profiles: Option<&ProfileStore>,
+) -> Result<(), String> {
+    let live = if let Some(ep) = endpoint {
+        let api = MihomoApi::new(ep);
+        match api.get_config_state() {
+            Ok((_, false, _)) => Ok(()),
+            _ => api.set_tun_enabled(false),
+        }
+    } else {
+        Ok(())
+    };
+    if let Some(store) = profiles.filter(|p| p.runtime_config_path().is_file()) {
+        store.update_runtime_tun(false)?;
+    }
+    live
+}
+
 enum BgMessage {
     KernelDetected {
         detected: Option<DetectedKernel>,
@@ -138,10 +157,12 @@ enum BgMessage {
     LocalProfileImported(Result<ProfileEntry, String>),
     SystemProxyUpdated {
         enabled: bool,
+        tun_error: Option<String>,
         result: Result<(), String>,
     },
     TunUpdated {
         enabled: bool,
+        remember: bool,
         result: Result<(), String>,
     },
     TunInstalled {
@@ -151,7 +172,7 @@ enum BgMessage {
         result: Result<(), String>,
     },
     Toast(String),
-    ConfigState(ProxyMode, bool),
+    ConfigState(ControllerEndpoint, Result<(ProxyMode, bool), String>),
     RunStartupUpdateCheck,
     UpdateChecked {
         manual: bool,
@@ -186,6 +207,8 @@ pub struct CicadaApp {
     kernel_state: KernelState,
     endpoint: Option<ControllerEndpoint>,
     managed_child: Option<ManagedChild>,
+    proxy_job: Option<thread::JoinHandle<()>>,
+    pending_master: Option<bool>,
     collector: Option<CollectorHandle>,
     collector_shared: Option<Arc<CollectorSharedState>>,
     ai_worker: Option<AiWorkerHandle>,
@@ -269,12 +292,13 @@ impl CicadaApp {
         start_appearance: bool,
         start_onboarding: bool,
     ) -> Self {
-        let settings = AppSettings::load(&data_dir);
+        let mut settings = AppSettings::load(&data_dir);
         let ai_secrets = AiSecrets::load(&data_dir);
         let custom_fonts = list_custom_fonts(&data_dir);
         let profiles = ProfileStore::load(&data_dir);
         let (bg_tx, bg_rx) = mpsc::channel();
         let sys_proxy = platform::is_system_proxy_enabled().unwrap_or(settings.system_proxy_enabled);
+        settings.system_proxy_enabled = sys_proxy;
         let cached_tun_installed = platform::tun_service_installed();
         let cached_has_verge = default_clash_verge_dir().is_some();
         let onboarding_active = start_onboarding
@@ -291,7 +315,7 @@ impl CicadaApp {
         Self {
             data_dir,
             sys_proxy,
-            tun_enabled: settings.tun_enabled,
+            tun_enabled: false,
             settings,
             custom_fonts,
             profiles,
@@ -300,6 +324,8 @@ impl CicadaApp {
             kernel_state: KernelState::Disconnected,
             endpoint: None,
             managed_child: None,
+            proxy_job: None,
+            pending_master: None,
             collector: None,
             collector_shared: None,
             ai_worker: None,
@@ -454,10 +480,7 @@ impl CicadaApp {
         self.update_state.checking = true;
         self.update_state.checked_once = true;
         self.update_state.error = None;
-        let proxy_port = self
-            .kernel_state
-            .is_connected()
-            .then_some(self.settings.mixed_port);
+        let proxy_port = self.active_proxy_port();
         let tx = self.bg_tx.clone();
         let waker = self.waker.clone();
         let _ = thread::Builder::new()
@@ -483,10 +506,7 @@ impl CicadaApp {
         self.update_state.error = None;
 
         let data_dir = self.data_dir.clone();
-        let proxy_port = self
-            .kernel_state
-            .is_connected()
-            .then_some(self.settings.mixed_port);
+        let proxy_port = self.active_proxy_port();
         let tx = self.bg_tx.clone();
         let waker = self.waker.clone();
         let _ = thread::Builder::new()
@@ -526,7 +546,7 @@ impl CicadaApp {
     }
 
     fn spawn_connect_or_start_kernel(&mut self, show_toast: bool, after_tun_install: bool) {
-        if self.kernel_connecting && !after_tun_install {
+        if self.proxy_job.is_some() || self.kernel_connecting {
             return;
         }
         self.kernel_connecting = true;
@@ -537,15 +557,17 @@ impl CicadaApp {
         let waker = self.waker.clone();
         spawn_bg("cicada-kernel", move || {
             let detected = detect_or_start_kernel_lazy(&data_dir, &settings, || {
-                let mut effective = settings.clone();
-                if platform::tun_service_running() {
-                    effective.tun_enabled = true;
-                }
-                effective
+                settings
                     .active_profile_id
                     .as_deref()
-                    .and_then(|id| profiles.build_runtime_config(id, &effective).ok())
-                    .unwrap_or_else(|| profiles.runtime_config_path())
+                    .and_then(|id| profiles.build_runtime_config(id, &settings).ok())
+                    .or_else(|| {
+                        profiles
+                            .update_runtime_tun(settings.effective_tun())
+                            .ok()
+                            .map(|_| profiles.runtime_config_path())
+                    })
+                    .unwrap_or_default()
             });
             let _ = tx.send(BgMessage::KernelDetected {
                 detected,
@@ -578,6 +600,7 @@ impl CicadaApp {
         } else {
             self.endpoint = None;
             self.kernel_state = KernelState::Disconnected;
+            self.tun_enabled = false;
             self.start_or_switch_collector(None);
         }
 
@@ -592,20 +615,15 @@ impl CicadaApp {
             self.show_toast(self.kernel_state.short_label());
         }
 
-        if after_tun_install {
-            if !self.kernel_state.is_external() && !self.kernel_state.is_tun_service() {
-                self.tun_enabled = false;
-                self.show_toast_tone("TUN 服务未就绪，请稍后重试", Tone::Danger);
-                self.refresh_tray();
-            } else {
-                self.toggle_tun(true);
-            }
-        } else {
-            self.refresh_tray();
+        if after_tun_install && !self.kernel_state.is_tun_service() {
+            self.tun_enabled = false;
+            self.show_toast_tone("TUN 服务未就绪，请稍后重试", Tone::Danger);
         }
+        self.refresh_tray();
     }
 
     fn start_or_switch_collector(&mut self, endpoint: Option<ControllerEndpoint>) {
+        self.start_or_update_ai_worker();
         if let Some(ref handle) = self.collector {
             if let Some(ep) = endpoint {
                 handle.send(CollectorCommand::SwitchEndpoint(ep));
@@ -625,15 +643,18 @@ impl CicadaApp {
             self.last_sent_live_conns = None;
             self.sync_collector_ui_mode();
         }
-        self.start_or_update_ai_worker();
+    }
+
+    fn active_proxy_port(&self) -> Option<u16> {
+        (self.settings.system_proxy_enabled
+            && self.kernel_state.is_connected()
+            && self.settings.mixed_port > 0)
+            .then_some(self.settings.mixed_port)
     }
 
     fn ai_proxy_url(&self) -> Option<String> {
-        if self.kernel_state.is_connected() && self.settings.mixed_port > 0 {
-            Some(format!("http://127.0.0.1:{}", self.settings.mixed_port))
-        } else {
-            None
-        }
+        self.active_proxy_port()
+            .map(|port| format!("http://127.0.0.1:{port}"))
     }
 
     fn start_or_update_ai_worker(&mut self) {
@@ -1037,10 +1058,11 @@ impl CicadaApp {
         let tx = self.bg_tx.clone();
         let waker = self.waker.clone();
         spawn_bg("cicada-cfg-state", move || {
-            if let Ok((mode, tun, _)) = MihomoApi::new(ep).get_config_state() {
-                let _ = tx.send(BgMessage::ConfigState(mode, tun));
-                waker.wake();
-            }
+            let result = MihomoApi::new(ep.clone())
+                .get_config_state()
+                .map(|(mode, tun, _)| (mode, tun));
+            let _ = tx.send(BgMessage::ConfigState(ep, result));
+            waker.wake();
         });
     }
 
@@ -1150,59 +1172,68 @@ impl CicadaApp {
     }
 
     fn toggle_system_proxy(&mut self, enable: bool) {
-        // Optimistic UI toggle; execute `networksetup` off the UI thread to prevent stalls.
         self.sys_proxy = enable;
-        self.refresh_tray();
+        if self.proxy_job.is_some() || self.kernel_connecting {
+            self.pending_master = Some(enable);
+            return;
+        }
         let port = self.settings.mixed_port;
         let bypass = self.settings.bypass_domains.clone();
+        let endpoint = self.endpoint.clone();
+        let profiles = (!self.kernel_state.is_external()).then(|| self.profiles.clone());
         let tx = self.bg_tx.clone();
         let waker = self.waker.clone();
-        spawn_bg("cicada-sysproxy", move || {
+        self.proxy_job = Some(thread::spawn(move || {
+            // Always try both operations. A dead kernel must not strand the OS proxy.
+            let tun_error = if enable {
+                None
+            } else {
+                suspend_tun(endpoint, profiles.as_ref()).err()
+            };
             let result = if enable {
                 platform::apply_system_proxy(port, &bypass)
             } else {
                 platform::clear_system_proxy()
-            };
+            }
+            .and_then(|()| {
+                if platform::is_system_proxy_enabled().is_some_and(|actual| actual != enable) {
+                    Err("系统代理状态未生效".to_string())
+                } else {
+                    Ok(())
+                }
+            });
             let _ = tx.send(BgMessage::SystemProxyUpdated {
                 enabled: enable,
+                tun_error,
                 result,
             });
             waker.wake();
-        });
+        }));
+    }
+
+    fn apply_pending_master(&mut self) {
+        if let Some(enable) = self.pending_master.take() {
+            self.toggle_system_proxy(enable);
+        }
     }
 
     fn toggle_tun(&mut self, enable: bool) {
+        if !self.sys_proxy
+            || !self.settings.system_proxy_enabled
+            || self.proxy_job.is_some()
+            || self.kernel_connecting
+        {
+            self.tun_enabled = self.sys_proxy && self.settings.effective_tun();
+            self.refresh_tray();
+            return;
+        }
+        self.apply_tun(enable, true);
+    }
+
+    fn apply_tun(&mut self, enable: bool, remember: bool) {
         if enable && !self.kernel_state.is_external() && !self.kernel_state.is_tun_service() {
-            if let Some(bin) = find_mihomo_binary(&self.data_dir) {
-                let mut tun_settings = self.settings.clone();
-                tun_settings.tun_enabled = true;
-                let cfg = tun_settings
-                    .active_profile_id
-                    .as_deref()
-                    .and_then(|id| self.profiles.build_runtime_config(id, &tun_settings).ok())
-                    .unwrap_or_else(|| self.profiles.runtime_config_path());
-                if cfg.is_file() {
-                    if let Some(mut c) = self.managed_child.take() {
-                        c.stop();
-                    }
-                    let data_dir = self.data_dir.clone();
-                    let tx = self.bg_tx.clone();
-                    let waker = self.waker.clone();
-                    spawn_bg("cicada-tun-inst", move || {
-                        let result = if platform::tun_service_running() {
-                            Ok(())
-                        } else {
-                            platform::install_and_start_tun_service(&bin, &data_dir, &cfg)
-                        };
-                        if result.is_ok() {
-                            let _ = wait_for_cicada_socket();
-                        }
-                        let _ = tx.send(BgMessage::TunInstalled { result });
-                        waker.wake();
-                    });
-                    return;
-                }
-            }
+            self.install_tun_service();
+            return;
         }
         let Some(ep) = self.endpoint.clone() else {
             self.tun_enabled = false;
@@ -1210,16 +1241,79 @@ impl CicadaApp {
             self.refresh_tray();
             return;
         };
+        let profiles = (!self.kernel_state.is_external()).then(|| self.profiles.clone());
         let tx = self.bg_tx.clone();
         let waker = self.waker.clone();
-        spawn_bg("cicada-tun", move || {
-            let result = MihomoApi::new(ep).set_tun_enabled(enable);
+        self.proxy_job = Some(thread::spawn(move || {
+            let result = if !enable {
+                suspend_tun(Some(ep), profiles.as_ref())
+            } else if let Some(profiles) = profiles {
+                let api = MihomoApi::new(ep);
+                profiles.update_runtime_tun(true).and_then(|tun| {
+                    api.enable_managed_tun(&tun).inspect_err(|_| {
+                        let _ = api.set_tun_enabled(false);
+                        let _ = profiles.update_runtime_tun(false);
+                    })
+                })
+            } else {
+                MihomoApi::new(ep).set_tun_enabled(true)
+            };
             let _ = tx.send(BgMessage::TunUpdated {
                 enabled: enable,
+                remember,
                 result,
             });
             waker.wake();
-        });
+        }));
+    }
+
+    fn install_tun_service(&mut self) {
+        if self.proxy_job.is_some() || self.kernel_connecting || self.kernel_state.is_external() {
+            return;
+        }
+        let Some(bin) = find_mihomo_binary(&self.data_dir) else {
+            self.tun_enabled = false;
+            self.show_toast_tone("未找到 Mihomo 内核", Tone::Danger);
+            return;
+        };
+        // Boot inactive. Only enable after the privileged service has been detected.
+        let mut settings = self.settings.clone();
+        settings.system_proxy_enabled = false;
+        let cfg = settings
+            .active_profile_id
+            .as_deref()
+            .map(|id| self.profiles.build_runtime_config(id, &settings))
+            .unwrap_or_else(|| {
+                self.profiles
+                    .update_runtime_tun(false)
+                    .map(|_| self.profiles.runtime_config_path())
+            });
+        let cfg = match cfg {
+            Ok(path) => path,
+            Err(err) => {
+                self.tun_enabled = false;
+                self.show_toast_tone(err, Tone::Danger);
+                return;
+            }
+        };
+        if let Some(mut c) = self.managed_child.take() {
+            c.stop();
+        }
+        let data_dir = self.data_dir.clone();
+        let tx = self.bg_tx.clone();
+        let waker = self.waker.clone();
+        self.proxy_job = Some(thread::spawn(move || {
+            let result = if platform::tun_service_running() {
+                Ok(())
+            } else {
+                platform::install_and_start_tun_service(&bin, &data_dir, &cfg)
+            };
+            if result.is_ok() {
+                let _ = wait_for_cicada_socket();
+            }
+            let _ = tx.send(BgMessage::TunInstalled { result });
+            waker.wake();
+        }));
     }
 
     fn cleanup_on_exit(&mut self) {
@@ -1229,8 +1323,17 @@ impl CicadaApp {
         self.cleaned_up = true;
         self.flush_pending_opacity_save();
         self.icon_tx = None;
-        if self.sys_proxy && !self.kernel_state.is_external() {
-            let _ = platform::clear_system_proxy();
+        if let Some(job) = self.proxy_job.take() {
+            let _ = job.join();
+        }
+        if !self.kernel_state.is_external() {
+            let _ = suspend_tun(self.endpoint.clone(), Some(&self.profiles));
+            if (self.sys_proxy || self.settings.system_proxy_enabled)
+                && platform::clear_system_proxy().is_ok()
+            {
+                self.settings.system_proxy_enabled = false;
+                let _ = self.settings.save(&self.data_dir);
+            }
         }
         if let Some(mut c) = self.collector.take() {
             c.stop();
@@ -1355,6 +1458,7 @@ impl CicadaApp {
                     after_tun_install,
                 } => {
                     self.apply_detected_kernel(detected, show_toast, after_tun_install);
+                    self.apply_pending_master();
                 }
                 BgMessage::ProxiesLoaded(Ok(mut snap)) => {
                     if self.window_open || self.popover_open {
@@ -1425,17 +1529,22 @@ impl CicadaApp {
                 BgMessage::ProfileActivated {
                     result,
                     need_connect_kernel,
-                } => match result {
-                    Ok(()) => {
-                        if need_connect_kernel {
-                            self.spawn_connect_or_start_kernel(false, false);
-                        } else {
-                            self.spawn_refresh_proxies();
+                } => {
+                    self.proxy_job = None;
+                    match result {
+                        Ok(()) => {
+                            if need_connect_kernel {
+                                self.spawn_connect_or_start_kernel(false, false);
+                            } else {
+                                self.spawn_refresh_proxies();
+                                self.spawn_fetch_config_state();
+                            }
+                            self.show_toast_tone("配置已切换", Tone::Success);
                         }
-                        self.show_toast_tone("配置已切换", Tone::Success);
+                        Err(err) => self.show_toast_tone(err, Tone::Danger),
                     }
-                    Err(err) => self.show_toast_tone(err, Tone::Danger),
-                },
+                    self.apply_pending_master();
+                }
                 BgMessage::ClashImported(Ok(report)) => {
                     self.profiles = ProfileStore::load(&self.data_dir);
                     if let Some(ref active_id) = report.active_profile_id {
@@ -1498,54 +1607,79 @@ impl CicadaApp {
                     }
                     self.show_toast_tone(err, Tone::Danger);
                 }
-                BgMessage::SystemProxyUpdated { enabled, result } => {
+                BgMessage::SystemProxyUpdated {
+                    enabled,
+                    tun_error,
+                    result,
+                } => {
+                    self.proxy_job = None;
+                    if let Some(err) = tun_error {
+                        self.show_toast_tone(format!("无法确认 TUN 已停用：{err}"), Tone::Danger);
+                    } else if !enabled {
+                        self.tun_enabled = false;
+                    }
                     match result {
                         Ok(()) => {
                             self.sys_proxy = enabled;
                             self.settings.system_proxy_enabled = enabled;
                             let _ = self.settings.save(&self.data_dir);
+                            self.start_or_update_ai_worker();
+                            if self.pending_master.is_none() && self.settings.effective_tun() {
+                                self.apply_tun(true, false);
+                            }
                         }
                         Err(err) => {
-                            self.sys_proxy = !enabled;
+                            self.sys_proxy = self.settings.system_proxy_enabled;
                             self.show_toast_tone(err, Tone::Danger);
+                        }
+                    }
+                    self.apply_pending_master();
+                    self.refresh_tray();
+                }
+                BgMessage::TunInstalled { result } => {
+                    self.proxy_job = None;
+                    match result {
+                        Ok(()) => {
+                            self.settings.tun_enabled = true;
+                            let _ = self.settings.save(&self.data_dir);
+                            self.cached_tun_installed = platform::tun_service_installed();
+                            self.spawn_connect_or_start_kernel(false, true);
+                        }
+                        Err(err) => {
+                            self.tun_enabled = false;
+                            self.show_toast_tone(err, Tone::Danger);
+                            self.spawn_connect_or_start_kernel(false, false);
                         }
                     }
                     self.refresh_tray();
                 }
-                BgMessage::TunInstalled { result } => match result {
-                    Ok(()) => {
-                        self.cached_tun_installed = platform::tun_service_installed();
-                        self.spawn_connect_or_start_kernel(false, true);
+                BgMessage::TunUninstalled { result } => {
+                    self.proxy_job = None;
+                    match result {
+                        Ok(()) => {
+                            self.cached_tun_installed = false;
+                            self.tun_enabled = false;
+                            self.settings.tun_enabled = false;
+                            let _ = self.settings.save(&self.data_dir);
+                            self.show_toast("已卸载 TUN 服务");
+                            self.spawn_connect_or_start_kernel(false, false);
+                        }
+                        Err(err) => self.show_toast_tone(err, Tone::Danger),
                     }
-                    Err(err) => {
-                        self.tun_enabled = false;
-                        self.show_toast_tone(err, Tone::Danger);
-                        self.refresh_tray();
-                    }
-                },
-                BgMessage::TunUninstalled { result } => match result {
-                    Ok(()) => {
-                        self.cached_tun_installed = false;
-                        self.tun_enabled = false;
-                        self.show_toast("已卸载 TUN 服务");
-                        self.spawn_connect_or_start_kernel(false, false);
-                    }
-                    Err(err) => self.show_toast_tone(err, Tone::Danger),
-                },
-                BgMessage::TunUpdated { enabled, result } => {
+                    self.apply_pending_master();
+                }
+                BgMessage::TunUpdated {
+                    enabled,
+                    remember,
+                    result,
+                } => {
+                    self.proxy_job = None;
                     match result {
                         Ok(()) => {
                             self.tun_enabled = enabled;
-                            self.settings.tun_enabled = enabled;
-                            let _ = self.settings.save(&self.data_dir);
-                            if !self.kernel_state.is_external() {
-                                if let Some(id) = self.settings.active_profile_id.clone() {
-                                    let profiles = self.profiles.clone();
-                                    let settings = self.settings.clone();
-                                    spawn_bg("cicada-rt-cfg", move || {
-                                        let _ = profiles.build_runtime_config(&id, &settings);
-                                    });
-                                }
+                            if remember {
+                                self.settings.tun_enabled = enabled;
+                                let _ = self.settings.save(&self.data_dir);
                             }
                         }
                         Err(err) => {
@@ -1553,12 +1687,31 @@ impl CicadaApp {
                             self.show_toast_tone(err, Tone::Danger);
                         }
                     }
+                    self.apply_pending_master();
                     self.refresh_tray();
                 }
                 BgMessage::Toast(text) => self.show_toast(text),
-                BgMessage::ConfigState(mode, tun) => {
-                    self.mode = mode;
-                    self.tun_enabled = tun;
+                BgMessage::ConfigState(ep, result) => {
+                    if self.endpoint.as_ref() != Some(&ep) || self.proxy_job.is_some() {
+                        continue;
+                    }
+                    let target = self.settings.effective_tun();
+                    match result {
+                        Ok((mode, tun)) => {
+                            self.mode = mode;
+                            self.tun_enabled = tun;
+                            if !self.kernel_state.is_external()
+                                && tun != target
+                                && (!target || self.kernel_state.is_tun_service())
+                            {
+                                self.apply_tun(target, false);
+                            }
+                        }
+                        Err(_) if !target && !self.kernel_state.is_external() => {
+                            self.apply_tun(false, false)
+                        }
+                        Err(err) => self.show_toast_tone(err, Tone::Danger),
+                    }
                     self.refresh_tray();
                 }
                 BgMessage::RunStartupUpdateCheck => {
@@ -2063,7 +2216,7 @@ impl CicadaApp {
                     self.spawn_connect_or_start_kernel(true, false);
                 }
                 OnboardingAction::ToggleSystemProxy(on) => self.toggle_system_proxy(on),
-                OnboardingAction::InstallTunService => self.toggle_tun(true),
+                OnboardingAction::InstallTunService => self.install_tun_service(),
                 OnboardingAction::TogglePanelStyle => {
                     self.opacity_save_due = None;
                     let _ = self.settings.save(&self.data_dir);
@@ -2639,6 +2792,11 @@ impl CicadaApp {
                                     });
                                 }
                             }
+                            ProfilesAction::Activate(_)
+                                if self.proxy_job.is_some() || self.kernel_connecting =>
+                            {
+                                self.show_toast("代理切换中，请稍后重试");
+                            }
                             ProfilesAction::Activate(id) => {
                                 self.settings.active_profile_id = Some(id.clone());
                                 let _ = self.settings.save(&self.data_dir);
@@ -2651,7 +2809,7 @@ impl CicadaApp {
                                     let tx = self.bg_tx.clone();
                                     let waker = self.waker.clone();
                                     self.show_toast("正在切换配置...");
-                                    spawn_bg("cicada-activate", move || {
+                                    self.proxy_job = Some(thread::spawn(move || {
                                         let (result, need_connect_kernel) =
                                             match profiles.build_runtime_config(&id, &settings) {
                                                 Ok(path) => {
@@ -2674,7 +2832,7 @@ impl CicadaApp {
                                             need_connect_kernel,
                                         });
                                         waker.wake();
-                                    });
+                                    }));
                                 }
                             }
                             ProfilesAction::Refresh(id) => {
@@ -2813,15 +2971,20 @@ impl CicadaApp {
                             SettingsAction::ReconnectKernel => {
                                 self.spawn_connect_or_start_kernel(true, false);
                             }
-                            SettingsAction::InstallTunService => self.toggle_tun(true),
+                            SettingsAction::InstallTunService => self.install_tun_service(),
+                            SettingsAction::UninstallTunService
+                                if self.proxy_job.is_some() || self.kernel_connecting =>
+                            {
+                                self.show_toast("代理切换中，请稍后重试");
+                            }
                             SettingsAction::UninstallTunService => {
                                 let tx = self.bg_tx.clone();
                                 let waker = self.waker.clone();
-                                spawn_bg("cicada-tun-rm", move || {
+                                self.proxy_job = Some(thread::spawn(move || {
                                     let result = platform::uninstall_tun_service();
                                     let _ = tx.send(BgMessage::TunUninstalled { result });
                                     waker.wake();
-                                });
+                                }));
                             }
                             SettingsAction::ClearHistory => {
                                 if let Some(ref c) = self.collector {

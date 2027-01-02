@@ -168,7 +168,32 @@ impl MihomoApi {
 
     pub fn set_tun_enabled(&self, enabled: bool) -> Result<(), String> {
         let body = json!({ "tun": { "enable": enabled } }).to_string();
-        self.patch_configs(&body)
+        self.patch_configs(&body)?;
+        self.verify_tun(enabled)
+    }
+
+    /// Change only the TUN listener, preserving the live policy mode and selected nodes.
+    pub fn enable_managed_tun(&self, tun: &serde_yaml::Value) -> Result<(), String> {
+        let mut patch = json!({ "enable": true });
+        for key in [
+            "route-exclude-address",
+            "auto-route",
+            "auto-detect-interface",
+            "stack",
+        ] {
+            if let Some(value) = tun.get(key) {
+                patch[key] = serde_json::to_value(value).map_err(|e| e.to_string())?;
+            }
+        }
+        self.patch_configs(&json!({ "tun": patch }).to_string())?;
+        self.verify_tun(true)
+    }
+
+    fn verify_tun(&self, enabled: bool) -> Result<(), String> {
+        if self.get_config_state()?.1 != enabled {
+            return Err("内核未切换到请求的 TUN 状态".to_string());
+        }
+        Ok(())
     }
 
     pub fn set_find_process_mode(&self, mode: &str) -> Result<(), String> {
@@ -412,6 +437,76 @@ fn hex_char(n: u8) -> char {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_patch_preserves_other_settings_and_verifies_live_state() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let sock =
+            std::env::temp_dir().join(format!("cicada-tun-test-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut patches = Vec::new();
+            for expected in [true, false] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut conn);
+                let mut headers = Vec::new();
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    headers.push(line);
+                }
+                assert!(headers[0].starts_with("PATCH /configs "));
+                let len = headers
+                    .iter()
+                    .find_map(|h| h.strip_prefix("Content-Length: "))
+                    .unwrap();
+                let mut body = vec![0; len.parse().unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let patch = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                assert_eq!(patch["tun"]["enable"], expected);
+                patches.push(patch);
+                conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                drop(conn);
+                let (mut conn, _) = listener.accept().unwrap();
+                let reader = BufReader::new(&mut conn);
+                let mut lines = reader.lines();
+                assert!(lines.next().unwrap().unwrap().starts_with("GET /configs "));
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                // Simulate a kernel accepting the disable request but leaving TUN active.
+                let body = r#"{"tun":{"enable":true}}"#;
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            patches
+        });
+        let api = MihomoApi::new(ControllerEndpoint::UnixSocket {
+            path: sock.clone(),
+            secret: String::new(),
+        });
+        let tun = serde_yaml::from_str("route-exclude-address: [192.0.2.1/32]").unwrap();
+        api.enable_managed_tun(&tun).unwrap();
+        assert!(api.set_tun_enabled(false).is_err());
+        let patches = server.join().unwrap();
+        std::fs::remove_file(sock).unwrap();
+        assert_eq!(
+            patches[0],
+            json!({"tun":{"enable":true, "route-exclude-address":["192.0.2.1/32"]}})
+        );
+        assert_eq!(patches[1], json!({"tun":{"enable":false}}));
+    }
 
     #[test]
     fn version_rejects_json_without_version_field() {

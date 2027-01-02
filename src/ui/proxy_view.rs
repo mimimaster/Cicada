@@ -257,7 +257,11 @@ pub fn render_proxy_view(
                             if ui.switch(sys_proxy, "系统代理").changed() {
                                 action = ProxyAction::ToggleSystemProxy(*sys_proxy);
                             }
-                            if ui.switch(tun_enabled, "TUN").changed() {
+                            if ui
+                                .switch(tun_enabled, "TUN")
+                                .disabled(!*sys_proxy)
+                                .changed()
+                            {
                                 action = ProxyAction::ToggleTun(*tun_enabled);
                             }
                         });

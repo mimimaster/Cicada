@@ -632,7 +632,11 @@ pub fn render_popover_view(
                                             });
                                             hairline_divider(ui, p);
                                             pop_row(ui, p, "TUN 模式", |ui| {
-                                                if ui.switch(tun_enabled, "").changed() {
+                                                if ui
+                                                    .switch(tun_enabled, "")
+                                                    .disabled(!*sys_proxy)
+                                                    .changed()
+                                                {
                                                     action = PopoverAction::ToggleTun(*tun_enabled);
                                                 }
                                             });

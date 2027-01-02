@@ -24,6 +24,7 @@ pub struct AppSettings {
     pub find_process_always: bool,
     pub prefer_tun_service: bool,
     pub system_proxy_enabled: bool,
+    /// User preference retained while system proxy is off.
     pub tun_enabled: bool,
     pub mixed_port: u16,
     pub bypass_domains: Vec<String>,
@@ -89,6 +90,10 @@ pub fn default_bypass_domains() -> Vec<String> {
 }
 
 impl AppSettings {
+    pub fn effective_tun(&self) -> bool {
+        self.system_proxy_enabled && self.tun_enabled
+    }
+
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join(SETTINGS_FILE);
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -159,6 +164,20 @@ pub fn set_private_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn master_switch_suspends_tun_without_forgetting_it() {
+        let mut settings = AppSettings::default();
+        settings.system_proxy_enabled = true;
+        assert!(!settings.effective_tun());
+        settings.tun_enabled = true;
+        assert!(settings.effective_tun());
+        settings.system_proxy_enabled = false;
+        assert!(!settings.effective_tun());
+        assert!(settings.tun_enabled);
+        settings.system_proxy_enabled = true;
+        assert!(settings.effective_tun());
+    }
 
     #[test]
     fn opacity_defaults_and_clamping_follow_panel_style() {

@@ -203,6 +203,16 @@ struct PrevConn {
     generation: u64,
 }
 
+fn is_mihomo(process: &str, path: &str) -> bool {
+    let exe = if path.trim().is_empty() {
+        process
+    } else {
+        path
+    };
+    let name = exe.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+    name.eq_ignore_ascii_case("mihomo") || name.eq_ignore_ascii_case("mihomo.exe")
+}
+
 /// Pure, unit-testable delta accounting engine for Mihomo `/connections` snapshots.
 /// Guarantees `sum(app deltas) + unattributed_delta == global_delta` and handles
 /// kernel restart counter resets without underflow or negative spikes.
@@ -294,8 +304,8 @@ impl DeltaTracker {
             return (LiveRates::default(), built.map(Arc::from));
         }
 
-        let global_delta_up = up_total.saturating_sub(self.last_up_total);
-        let global_delta_down = down_total.saturating_sub(self.last_down_total);
+        let mut global_delta_up = up_total.saturating_sub(self.last_up_total);
+        let mut global_delta_down = down_total.saturating_sub(self.last_down_total);
         self.last_up_total = up_total;
         self.last_down_total = down_total;
 
@@ -348,6 +358,14 @@ impl DeltaTracker {
             }
 
             if !has_delta {
+                continue;
+            }
+
+            // Retain the per-connection baseline and live diagnostics. Remove the
+            // transport delta before calculating the unattributed remainder.
+            if is_mihomo(&c.metadata.process, &c.metadata.process_path) {
+                global_delta_up = global_delta_up.saturating_sub(delta_up);
+                global_delta_down = global_delta_down.saturating_sub(delta_down);
                 continue;
             }
 
@@ -465,8 +483,8 @@ impl DeltaTracker {
             return LiveRates::default();
         }
 
-        let global_delta_up = up_total.saturating_sub(self.last_up_total);
-        let global_delta_down = down_total.saturating_sub(self.last_down_total);
+        let mut global_delta_up = up_total.saturating_sub(self.last_up_total);
+        let mut global_delta_down = down_total.saturating_sub(self.last_down_total);
         self.last_up_total = up_total;
         self.last_down_total = down_total;
 
@@ -502,6 +520,14 @@ impl DeltaTracker {
             };
 
             if delta_up == 0 && delta_down == 0 && !is_new {
+                continue;
+            }
+
+            // Retain the per-connection baseline and live diagnostics. Remove the
+            // transport delta before calculating the unattributed remainder.
+            if is_mihomo(&c.process, &c.process_path) {
+                global_delta_up = global_delta_up.saturating_sub(delta_up);
+                global_delta_down = global_delta_down.saturating_sub(delta_down);
                 continue;
             }
 
@@ -965,6 +991,55 @@ mod tests {
         batch.clear();
         tracker.process_snapshot(1_767_100_002, 10, 20, &[], &mut batch, &mut resolve);
         assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn kernel_transport_is_excluded_but_client_traffic_and_short_connections_remain() {
+        let json = r#"{
+            "uploadTotal": 180, "downloadTotal": 850,
+            "connections": [
+                {"id":"kernel", "upload":100, "download":500, "metadata":{
+                    "processPath":"/Applications/Cicada.app/Contents/Resources/bin/mihomo", "host":"node.example.com"}},
+                {"id":"client", "upload":50, "download":300, "metadata":{
+                    "process":"cicada", "processPath":"/Applications/Cicada.app/Contents/MacOS/cicada", "host":"example.com"}}
+            ]
+        }"#;
+        let snap = parse_raw_connections_snapshot(json).unwrap();
+        let mut tracker = DeltaTracker::default();
+        let mut batch = FlushBatch::default();
+        let resolve = |_: &str, name: &str, _: &str, _: i64| {
+            assert_eq!(name, "Cicada");
+            1
+        };
+        tracker.process_raw_snapshot(0, 0, 0, &[], &mut batch, false, resolve);
+        let (rates, live) = tracker.process_raw_snapshot(
+            1,
+            snap.upload_total,
+            snap.download_total,
+            snap.connections.as_deref().unwrap(),
+            &mut batch,
+            true,
+            resolve,
+        );
+        assert_eq!((rates.up_bps, rates.down_bps), (80, 350));
+        assert_eq!(batch.hosts.len(), 1);
+        assert_eq!(batch.hosts.values().next().unwrap().up_bytes, 50);
+        let (_, short) = batch
+            .apps
+            .iter()
+            .find(|(k, _)| k.app_id == UNATTRIBUTED_APP_ID)
+            .unwrap();
+        assert_eq!((short.up_bytes, short.down_bytes), (30, 50));
+        let mut live = live.unwrap().to_vec();
+        assert_eq!(live.len(), 2);
+        live[0].upload += 50;
+        live[0].download += 100;
+        batch.clear();
+        let rates = tracker.process_snapshot(2, 230, 950, &live, &mut batch, resolve);
+        assert_eq!((rates.up_bps, rates.down_bps), (0, 0));
+        assert!(batch.is_empty());
+        assert!(is_mihomo("MIHOMO.EXE", ""));
+        assert!(!is_mihomo("mihomo-helper", ""));
     }
 
     #[test]
