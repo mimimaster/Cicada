@@ -9,6 +9,10 @@ fn main() {
         return;
     }
 
+    if cicada::ai::engine_bridge::maybe_run_scan_helper_from_args() {
+        return;
+    }
+
     if let Err(err) = cicada::ui::shell::run_app() {
         eprintln!("[cicada] fatal: {err}");
         std::process::exit(1);

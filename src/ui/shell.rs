@@ -12,15 +12,18 @@ use cpui::{
 };
 use cpui_icons::IconName;
 
+use crate::ai::{AiCommand, AiSharedState, AiWorkerHandle};
 use crate::config::profiles::{fetch_and_write_subscription, refresh_and_write_profile};
 use crate::config::{
     default_clash_verge_dir, detect_clash_sources, import_from_clash_source,
     import_local_yaml_file, inspect_clash_dir, validate_runtime_config, ProfileStore,
 };
 use crate::contracts::{
-    default_data_dir, format_bytes, format_rate, now_unix_secs, AppDetailData, AppRankingRow,
-    ClashClientKind, CustomFontEntry, DelayStatus, KernelState, LiveRates, PanelStyle,
-    ProfileEntry, ProxiesSnapshot, ProxyMode, TimelineData, VergeImportReport, APP_ID, APP_NAME,
+    default_data_dir, format_bytes, format_rate, now_unix_secs, AiDomainTrafficSummary,
+    AiLedgerSnapshot, AiPricingMetaRow, AiReconcileReport, AiSourceStatusRow, AppDetailData,
+    AppRankingRow, ClashClientKind, CustomFontEntry, DelayStatus, KernelState, LiveRates,
+    PanelStyle, ProfileEntry, ProxiesSnapshot, ProxyMode, TimelineData, VergeImportReport,
+    APP_ID, APP_NAME,
 };
 use crate::mihomo::lifecycle::{
     detect_or_start_kernel_lazy, find_mihomo_binary, wait_for_cicada_socket, DetectedKernel,
@@ -37,7 +40,8 @@ use crate::storage::fonts::{
     build_font_set, delete_custom_font, import_custom_font, list_custom_fonts,
 };
 use crate::storage::settings::ensure_private_dir;
-use crate::storage::{AppSettings, TrafficDb};
+use crate::storage::{AiSecrets, AppSettings, TrafficDb};
+use crate::ui::ai_view::{render_ai_view, AiAction, AiViewState};
 use crate::ui::connections_view::{
     render_connections_view, ConnectionsAction, ConnectionsViewState,
 };
@@ -93,6 +97,7 @@ fn spawn_bg(name: &str, f: impl FnOnce() + Send + 'static) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum NavTab {
     Traffic,
+    AiUsage,
     Connections,
     #[default]
     Proxies,
@@ -104,6 +109,7 @@ enum NavTab {
 enum SettingsSubNav {
     None,
     Appearance,
+    Ai,
     General,
 }
 
@@ -182,6 +188,17 @@ pub struct CicadaApp {
     managed_child: Option<ManagedChild>,
     collector: Option<CollectorHandle>,
     collector_shared: Option<Arc<CollectorSharedState>>,
+    ai_worker: Option<AiWorkerHandle>,
+    ai_shared: Option<Arc<AiSharedState>>,
+    ai_secrets: AiSecrets,
+    ai_last_rev: u64,
+    ai_local_ledger: AiLedgerSnapshot,
+    ai_domain_ledger: AiLedgerSnapshot,
+    ai_domain_traffic: Vec<AiDomainTrafficSummary>,
+    ai_source_states: Vec<AiSourceStatusRow>,
+    ai_pricing_meta: Vec<AiPricingMetaRow>,
+    ai_reconcile: Option<AiReconcileReport>,
+    ai_last_error: Option<String>,
     tray: Option<PlatformTray>,
     instance_guard: Option<SingleInstanceGuard>,
     ipc_rx: Option<Receiver<InstanceCommand>>,
@@ -238,6 +255,7 @@ pub struct CicadaApp {
     onboarding_active: bool,
     onboarding_state: OnboardingState,
     traffic_state: TrafficViewState,
+    ai_state: AiViewState,
     proxy_state: ProxyViewState,
     connections_state: ConnectionsViewState,
     profiles_state: ProfilesViewState,
@@ -252,6 +270,7 @@ impl CicadaApp {
         start_onboarding: bool,
     ) -> Self {
         let settings = AppSettings::load(&data_dir);
+        let ai_secrets = AiSecrets::load(&data_dir);
         let custom_fonts = list_custom_fonts(&data_dir);
         let profiles = ProfileStore::load(&data_dir);
         let (bg_tx, bg_rx) = mpsc::channel();
@@ -283,6 +302,17 @@ impl CicadaApp {
             managed_child: None,
             collector: None,
             collector_shared: None,
+            ai_worker: None,
+            ai_shared: None,
+            ai_secrets,
+            ai_last_rev: 0,
+            ai_local_ledger: AiLedgerSnapshot::default(),
+            ai_domain_ledger: AiLedgerSnapshot::default(),
+            ai_domain_traffic: Vec::new(),
+            ai_source_states: Vec::new(),
+            ai_pricing_meta: Vec::new(),
+            ai_reconcile: None,
+            ai_last_error: None,
             tray: None,
             instance_guard,
             ipc_rx: None,
@@ -335,12 +365,13 @@ impl CicadaApp {
             onboarding_active,
             onboarding_state,
             traffic_state: TrafficViewState::default(),
+            ai_state: AiViewState::default(),
             proxy_state: ProxyViewState::default(),
             connections_state: ConnectionsViewState::default(),
             profiles_state: ProfilesViewState::default(),
             settings_state: SettingsViewState {
                 section: SettingsSection::Appearance,
-                confirm_clear: false,
+                ..Default::default()
             },
         }
     }
@@ -594,9 +625,65 @@ impl CicadaApp {
             self.last_sent_live_conns = None;
             self.sync_collector_ui_mode();
         }
+        self.start_or_update_ai_worker();
+    }
+
+    fn ai_proxy_url(&self) -> Option<String> {
+        if self.kernel_state.is_connected() && self.settings.mixed_port > 0 {
+            Some(format!("http://127.0.0.1:{}", self.settings.mixed_port))
+        } else {
+            None
+        }
+    }
+
+    fn start_or_update_ai_worker(&mut self) {
+        let proxy_url = self.ai_proxy_url();
+        if let Some(ref w) = self.ai_worker {
+            w.send(AiCommand::UpdateConfig {
+                settings: self.settings.ai.clone(),
+                proxy_url,
+            });
+            return;
+        }
+        if let Ok(handle) = AiWorkerHandle::start(
+            self.data_dir.clone(),
+            self.settings.ai.clone(),
+            proxy_url,
+            self.waker.clone(),
+        ) {
+            handle.send(AiCommand::SetUiVisible(self.window_open));
+            self.ai_shared = Some(handle.shared());
+            self.ai_worker = Some(handle);
+        }
+    }
+
+    fn sync_ai_snapshot_from_shared(&mut self) {
+        let Some(ref shared) = self.ai_shared else {
+            return;
+        };
+        let rev = shared.revision();
+        if rev != self.ai_last_rev {
+            self.ai_last_rev = rev;
+            let (loc, dom, traf, states, meta, rec, err) = shared.snapshot();
+            self.ai_local_ledger = loc;
+            self.ai_domain_ledger = dom;
+            self.ai_domain_traffic = traf;
+            self.ai_source_states = states;
+            self.ai_pricing_meta = meta;
+            self.ai_reconcile = rec;
+            self.ai_last_error = err;
+            if let Some((_, res)) = shared.take_last_domain_test() {
+                self.settings_state.domain_form.test_message = Some((res.ok, res.message));
+            }
+        }
     }
 
     fn sync_collector_ui_mode(&mut self) {
+        if let Some(ref w) = self.ai_worker {
+            let ai_visible = self.window_open
+                || (self.popover_open && self.popover_state.tab == PopoverTab::Token);
+            w.send(AiCommand::SetUiVisible(ai_visible));
+        }
         let Some(ref c) = self.collector else {
             return;
         };
@@ -712,6 +799,10 @@ impl CicadaApp {
         self.popover_saw_focus = false;
         if self.popover_state.tab == PopoverTab::Traffic {
             self.reload_traffic_data();
+        } else if self.popover_state.tab == PopoverTab::Token {
+            if let Some(ref w) = self.ai_worker {
+                w.send(AiCommand::RefreshSnapshot);
+            }
         }
         if self.proxies.groups.is_empty() || self.popover_state.tab == PopoverTab::Proxies {
             self.spawn_refresh_proxies();
@@ -1144,6 +1235,9 @@ impl CicadaApp {
         if let Some(mut c) = self.collector.take() {
             c.stop();
         }
+        if let Some(mut w) = self.ai_worker.take() {
+            w.stop();
+        }
         if let Some(mut child) = self.managed_child.take() {
             child.stop();
         }
@@ -1569,6 +1663,7 @@ impl CicadaApp {
                 self.reload_traffic_data();
             }
         }
+        self.sync_ai_snapshot_from_shared();
 
         let live_connected = self
             .collector_shared
@@ -1608,6 +1703,7 @@ impl CicadaApp {
                 self.settings.show_tray_speed,
             ));
         }
+        self.start_or_update_ai_worker();
         let (light, dark) = themes_for_style(
             self.settings.theme_mode,
             self.settings.accent_preset,
@@ -1668,6 +1764,7 @@ impl CicadaApp {
         match self.tab {
             NavTab::Proxies => "代理",
             NavTab::Traffic => "流量",
+            NavTab::AiUsage => "AI",
             NavTab::Connections => "连接",
             NavTab::Profiles => "配置",
             NavTab::Settings => self.settings_state.section.label(),
@@ -1722,6 +1819,10 @@ impl CicadaApp {
             &self.kernel_state,
             rates,
             conn_count,
+            self.settings.ai.enabled,
+            &self.ai_local_ledger,
+            self.ai_state.range,
+            self.ai_state.selected_day,
             p,
         );
 
@@ -1729,6 +1830,10 @@ impl CicadaApp {
             self.sync_collector_ui_mode();
             if self.popover_state.tab == PopoverTab::Traffic {
                 self.reload_traffic_data();
+            } else if self.popover_state.tab == PopoverTab::Token {
+                if let Some(ref w) = self.ai_worker {
+                    w.send(AiCommand::RefreshSnapshot);
+                }
             } else if self.popover_state.tab == PopoverTab::Proxies && self.proxies.groups.is_empty()
             {
                 self.spawn_refresh_proxies();
@@ -1740,18 +1845,47 @@ impl CicadaApp {
             PopoverAction::Refresh => {
                 self.spawn_refresh_proxies();
                 self.reload_traffic_data();
+                if self.popover_state.tab == PopoverTab::Token && self.settings.ai.enabled {
+                    if let Some(ref w) = self.ai_worker {
+                        w.send(AiCommand::ScanNow {
+                            force_unpause: false,
+                        });
+                    }
+                }
             }
             PopoverAction::OpenMainWindow => {
-                self.open_main_from_popover(ui, self.tab);
+                let target_tab = if self.popover_state.tab == PopoverTab::Token {
+                    NavTab::AiUsage
+                } else {
+                    self.tab
+                };
+                self.open_main_from_popover(ui, target_tab);
             }
             PopoverAction::OpenSettings => {
                 self.open_main_from_popover(ui, NavTab::Settings);
+            }
+            PopoverAction::OpenAiSettings => {
+                self.open_main_from_popover(ui, NavTab::Settings);
+                self.settings_state.section = SettingsSection::Ai;
             }
             PopoverAction::OpenConnections => {
                 self.open_main_from_popover(ui, NavTab::Connections);
             }
             PopoverAction::SetMode(m) => self.set_mode(m),
             PopoverAction::SelectNode { group, node } => self.select_proxy_node(group, node),
+            PopoverAction::SelectAiRange(r) => {
+                self.ai_state.range = r;
+                self.ai_state.selected_day = None;
+                if let Some(ref w) = self.ai_worker {
+                    w.send(AiCommand::SetRange(r));
+                }
+            }
+            PopoverAction::SelectAiDay(day) => {
+                self.ai_state.selected_day = day;
+                if let Some(ref w) = self.ai_worker {
+                    w.send(AiCommand::SetSelectedDay(day));
+                }
+            }
             PopoverAction::ToggleSystemProxy(on) => self.toggle_system_proxy(on),
             PopoverAction::ToggleTun(on) => self.toggle_tun(on),
             PopoverAction::ToggleTraySpeed(on) => {
@@ -1813,11 +1947,18 @@ impl CicadaApp {
             } else if ui.shortcut_pressed(Shortcut::command('5')) {
                 self.tab = NavTab::Settings;
                 self.settings_menu_open = true;
+            } else if ui.shortcut_pressed(Shortcut::command('6')) {
+                self.tab = NavTab::AiUsage;
             } else if ui.shortcut_pressed(Shortcut::command('\\')) {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
             } else if ui.shortcut_pressed(Shortcut::command('r')) {
                 self.spawn_refresh_proxies();
                 self.reload_traffic_data();
+                if self.tab == NavTab::AiUsage {
+                    if let Some(ref w) = self.ai_worker {
+                        w.send(AiCommand::ScanNow { force_unpause: false });
+                    }
+                }
             }
         }
 
@@ -2013,6 +2154,8 @@ impl CicadaApp {
                                     .icon(IconName::Globe);
                                 ui.sidebar_item(&mut self.tab, NavTab::Traffic, "流量")
                                     .icon(IconName::History);
+                                ui.sidebar_item(&mut self.tab, NavTab::AiUsage, "AI")
+                                    .icon(IconName::Sparkle);
                                 if conn_count > 0 {
                                     ui.sidebar_item(&mut self.tab, NavTab::Connections, "连接")
                                         .icon(IconName::ArrowLeftRight)
@@ -2034,6 +2177,7 @@ impl CicadaApp {
                                                 SettingsSection::Appearance => {
                                                     SettingsSubNav::Appearance
                                                 }
+                                                SettingsSection::Ai => SettingsSubNav::Ai,
                                                 SettingsSection::General => SettingsSubNav::General,
                                             }
                                         } else {
@@ -2042,6 +2186,8 @@ impl CicadaApp {
                                         let before = sub;
                                         ui.sidebar_item(&mut sub, SettingsSubNav::Appearance, "外观")
                                             .icon(IconName::Palette);
+                                        ui.sidebar_item(&mut sub, SettingsSubNav::Ai, "AI 统计")
+                                            .icon(IconName::Sparkle);
                                         ui.sidebar_item(&mut sub, SettingsSubNav::General, "通用")
                                             .icon(IconName::Settings);
                                         if sub != before {
@@ -2050,6 +2196,11 @@ impl CicadaApp {
                                                     self.tab = NavTab::Settings;
                                                     self.settings_state.section =
                                                         SettingsSection::Appearance;
+                                                }
+                                                SettingsSubNav::Ai => {
+                                                    self.tab = NavTab::Settings;
+                                                    self.settings_state.section =
+                                                        SettingsSection::Ai;
                                                 }
                                                 SettingsSubNav::General => {
                                                     self.tab = NavTab::Settings;
@@ -2107,6 +2258,14 @@ impl CicadaApp {
                                     NavTab::Traffic,
                                     IconName::History,
                                     &format!("流量 ({MOD_KEY}1)"),
+                                );
+                                compact_nav_btn(
+                                    ui,
+                                    p,
+                                    &mut self.tab,
+                                    NavTab::AiUsage,
+                                    IconName::Sparkle,
+                                    &format!("AI ({MOD_KEY}6)"),
                                 );
                                 compact_nav_btn(
                                     ui,
@@ -2316,6 +2475,64 @@ impl CicadaApp {
                             }
                         }
                     }
+                    NavTab::AiUsage => {
+                        let scanning = self
+                            .ai_shared
+                            .as_ref()
+                            .is_some_and(|s| s.is_scanning());
+                        match render_ai_view(
+                            ui,
+                            &mut self.ai_state,
+                            self.settings.ai.enabled,
+                            self.settings.ai.paused_after_clear,
+                            scanning,
+                            &self.ai_local_ledger,
+                            &self.ai_domain_ledger,
+                            &self.ai_domain_traffic,
+                            self.ai_reconcile.as_ref(),
+                            self.ai_last_error.as_deref(),
+                            p,
+                        ) {
+                            AiAction::None => {}
+                            AiAction::ChangeRange(r) => {
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::SetRange(r));
+                                }
+                            }
+                            AiAction::SelectDay(day) => {
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::SetSelectedDay(day));
+                                }
+                            }
+                            AiAction::ScanNow { force_unpause } => {
+                                if force_unpause {
+                                    self.settings.ai.paused_after_clear = false;
+                                    let _ = self.settings.save(&self.data_dir);
+                                }
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::ScanNow { force_unpause });
+                                }
+                            }
+                            AiAction::OpenAiSettings => {
+                                self.tab = NavTab::Settings;
+                                self.settings_menu_open = true;
+                                self.settings_state.section = SettingsSection::Ai;
+                            }
+                            AiAction::RecordDecision {
+                                local,
+                                domain,
+                                verdict,
+                            } => {
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::RecordReconcileDecision {
+                                        local,
+                                        domain,
+                                        verdict,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     NavTab::Connections => {
                         let (active_conns, conns_rev) = self
                             .collector_shared
@@ -2505,6 +2722,9 @@ impl CicadaApp {
                             ui,
                             &mut self.settings_state,
                             &mut self.settings,
+                            &self.ai_secrets,
+                            &self.ai_pricing_meta,
+                            &self.ai_source_states,
                             &self.custom_fonts,
                             &self.kernel_state,
                             tun_installed,
@@ -2616,6 +2836,80 @@ impl CicadaApp {
                                 self.icons_requested.clear();
                                 self.show_toast_tone("统计数据已清空", Tone::Success);
                             }
+                            SettingsAction::ClearAiData => {
+                                self.settings.ai.paused_after_clear = true;
+                                let _ = self.settings.save(&self.data_dir);
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::ClearAllAiData);
+                                }
+                                self.ai_local_ledger = AiLedgerSnapshot::default();
+                                self.ai_domain_ledger = AiLedgerSnapshot::default();
+                                self.ai_reconcile = None;
+                                self.ai_source_states.clear();
+                                self.show_toast_tone("AI 统计数据已清空并暂停自动导入", Tone::Success);
+                            }
+                            SettingsAction::RefreshAiPricing => {
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::RefreshPricing { force: true });
+                                }
+                                self.show_toast_tone("正在刷新价格表", Tone::Success);
+                            }
+                            SettingsAction::OpenCustomPricingFile => {
+                                let dir = self.data_dir.join("ai_engine");
+                                let _ = ensure_private_dir(&dir);
+                                let path = dir.join("custom-pricing.json");
+                                if !path.exists() {
+                                    let _ = std::fs::write(&path, "{\n  \"models\": {}\n}\n");
+                                }
+                                let _ = platform::open_path(&path);
+                            }
+                            SettingsAction::SaveAiDomain { cfg, new_token } => {
+                                if let Some(tok) = new_token {
+                                    self.ai_secrets.set(cfg.id.clone(), tok);
+                                    let _ = self.ai_secrets.save(&self.data_dir);
+                                }
+                                if let Some(slot) = self
+                                    .settings
+                                    .ai
+                                    .custom_domains
+                                    .iter_mut()
+                                    .find(|d| d.id == cfg.id)
+                                {
+                                    *slot = cfg;
+                                } else {
+                                    self.settings.ai.custom_domains.push(cfg);
+                                }
+                                let _ = self.settings.save(&self.data_dir);
+                                self.start_or_update_ai_worker();
+                                self.show_toast_tone("监控域名已保存", Tone::Success);
+                            }
+                            SettingsAction::DeleteAiDomain(id) => {
+                                self.settings.ai.custom_domains.retain(|d| d.id != id);
+                                self.ai_secrets.remove(&id);
+                                let _ = self.ai_secrets.save(&self.data_dir);
+                                let _ = self.settings.save(&self.data_dir);
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::ClearDomainData(id));
+                                }
+                                self.start_or_update_ai_worker();
+                                self.show_toast_tone("已删除监控域名", Tone::Success);
+                            }
+                            SettingsAction::TestAiDomain { cfg, token_override } => {
+                                self.settings_state.domain_form.test_message =
+                                    Some((true, "测试中...".to_string()));
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::TestCustomDomain {
+                                        cfg,
+                                        token_override,
+                                    });
+                                }
+                            }
+                            SettingsAction::SyncAiDomain(id) => {
+                                if let Some(ref w) = self.ai_worker {
+                                    w.send(AiCommand::SyncDomain { domain_id: id });
+                                }
+                                self.show_toast_tone("正在同步站点日志", Tone::Success);
+                            }
                             SettingsAction::OpenDataDir => {
                                 let _ = platform::open_path(&self.data_dir);
                             }
@@ -2645,6 +2939,11 @@ impl CicadaApp {
             self.sync_collector_ui_mode();
             match self.tab {
                 NavTab::Traffic => self.reload_traffic_data(),
+                NavTab::AiUsage => {
+                    if let Some(ref w) = self.ai_worker {
+                        w.send(AiCommand::RefreshSnapshot);
+                    }
+                }
                 NavTab::Proxies => self.spawn_refresh_proxies(),
                 NavTab::Profiles => {
                     self.cached_has_verge = default_clash_verge_dir().is_some();

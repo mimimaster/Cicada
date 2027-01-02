@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::contracts::{
-    day_int_days_ago, floor_hour, floor_minute, local_day_int, AppDetailData, AppRankingRow,
-    AppRecord, BucketGranularity, HostDetailRow, RouteBreakdownRow, RouteFilter, SubProcessRow,
-    TimeRange, TimelineData, TimelinePoint, RETENTION_1H_DAYS, RETENTION_1M_HOURS,
+    day_int_days_ago, floor_hour, floor_minute, local_day_int, AiDomainAppTraffic,
+    AiDomainTrafficSummary, AiTimeRange, AppDetailData, AppRankingRow, AppRecord,
+    BucketGranularity, CustomAiDomainConfig, HostDetailRow, RouteBreakdownRow, RouteFilter,
+    SubProcessRow, TimeRange, TimelineData, TimelinePoint, RETENTION_1H_DAYS, RETENTION_1M_HOURS,
     RETENTION_HOST_1D_DAYS, RETENTION_HOST_1H_HOURS, UNATTRIBUTED_APP_ID, UNATTRIBUTED_APP_KEY,
     UNATTRIBUTED_DISPLAY_NAME,
 };
@@ -1463,6 +1464,155 @@ impl TrafficDb {
                 route_breakdown,
             })
         }
+    }
+
+    /// Read-only aggregate of outbound traffic for custom AI domains across
+    /// `app_host_1h` (24h) and `app_host_1d` (30d) inside one consistent read snapshot.
+    /// Exact rules take precedence over wildcard (`*.domain`) rules; among wildcards,
+    /// the longest suffix wins so every traffic row is counted at most once.
+    pub fn query_custom_domain_traffic(
+        &self,
+        domains: &[CustomAiDomainConfig],
+        range: AiTimeRange,
+        now_ts: i64,
+    ) -> Result<Vec<AiDomainTrafficSummary>, String> {
+        let active: Vec<&CustomAiDomainConfig> =
+            domains.iter().filter(|d| d.enabled && !d.domain.trim().is_empty()).collect();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let days = range.lookback_days().min(RETENTION_HOST_1D_DAYS - 1);
+        let start_day = day_int_days_ago(now_ts, days);
+        let end_day = local_day_int(now_ts);
+        let end_h = floor_hour(now_ts);
+        let start_h = match range {
+            AiTimeRange::Today => end_h.saturating_sub(23 * 3600),
+            _ => end_h.saturating_sub((RETENTION_HOST_1H_HOURS + 24) * 3600),
+        };
+
+        // Pre-normalize domain patterns once per query.
+        let patterns: Vec<(usize, bool, String)> = active
+            .iter()
+            .enumerate()
+            .map(|(idx, cfg)| {
+                let raw = cfg.domain.trim().to_ascii_lowercase();
+                let no_port = raw.split(':').next().unwrap_or(&raw).trim_end_matches('.');
+                if let Some(rest) = no_port.strip_prefix("*.") {
+                    (idx, true, rest.to_string())
+                } else {
+                    (idx, false, no_port.to_string())
+                }
+            })
+            .filter(|(_, _, s)| !s.is_empty())
+            .collect();
+
+        let match_domain = |host: &str| -> Option<usize> {
+            let h = host.trim().to_ascii_lowercase();
+            let h = h.split(':').next().unwrap_or(&h).trim_end_matches('.');
+            // Exact match wins unconditionally.
+            for &(idx, is_wild, ref pat) in &patterns {
+                if !is_wild && h == pat.as_str() {
+                    return Some(idx);
+                }
+            }
+            // Longest dot-delimited wildcard suffix (excluding bare root domain).
+            let mut best: Option<(usize, usize)> = None;
+            for &(idx, is_wild, ref pat) in &patterns {
+                if !is_wild || h.len() <= pat.len() + 1 {
+                    continue;
+                }
+                if h.ends_with(pat.as_str())
+                    && h.as_bytes().get(h.len() - pat.len() - 1) == Some(&b'.')
+                {
+                    if best.is_none_or(|(_, len)| pat.len() > len) {
+                        best = Some((idx, pat.len()));
+                    }
+                }
+            }
+            best.map(|(idx, _)| idx)
+        };
+
+        let mut summaries: Vec<AiDomainTrafficSummary> = active
+            .iter()
+            .map(|cfg| AiDomainTrafficSummary {
+                domain_id: cfg.id.clone(),
+                domain_pattern: cfg.domain.clone(),
+                label: if cfg.label.trim().is_empty() {
+                    cfg.domain.clone()
+                } else {
+                    cfg.label.clone()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let mut app_maps: Vec<HashMap<i64, AiDomainAppTraffic>> = vec![HashMap::new(); active.len()];
+
+        // Consistent read snapshot across app_host_1h and app_host_1d.
+        let mut app_names: HashMap<i64, String> = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare_cached("SELECT id, display_name FROM apps") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for (id, name) in rows.flatten() {
+                    app_names.insert(id, name);
+                }
+            }
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT host, app_id, SUM(up_bytes), SUM(down_bytes), SUM(conn_count)
+                 FROM (
+                     SELECT host, app_id, up_bytes, down_bytes, conn_count
+                     FROM app_host_1h
+                     WHERE bucket_ts >= ?1 AND bucket_ts <= ?2
+                     UNION ALL
+                     SELECT host, app_id, up_bytes, down_bytes, conn_count
+                     FROM app_host_1d
+                     WHERE day >= ?3 AND day <= ?4
+                 )
+                 GROUP BY host, app_id",
+            )
+            .map_err(|e| format!("查询自定义域名流量失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![start_h, end_h, start_day, end_day], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                ))
+            })
+            .map_err(|e| format!("读取自定义域名流量失败: {e}"))?;
+
+        for row in rows.flatten() {
+            let (host, app_id, up, down, conns) = row;
+            let Some(idx) = match_domain(&host) else {
+                continue;
+            };
+            summaries[idx].up_bytes = summaries[idx].up_bytes.saturating_add(up);
+            summaries[idx].down_bytes = summaries[idx].down_bytes.saturating_add(down);
+            summaries[idx].conn_count = summaries[idx].conn_count.saturating_add(conns);
+            let entry = app_maps[idx].entry(app_id).or_insert_with(|| AiDomainAppTraffic {
+                app_id,
+                display_name: app_names
+                    .get(&app_id)
+                    .cloned()
+                    .unwrap_or_else(|| UNATTRIBUTED_DISPLAY_NAME.to_string()),
+                ..Default::default()
+            });
+            entry.up_bytes = entry.up_bytes.saturating_add(up);
+            entry.down_bytes = entry.down_bytes.saturating_add(down);
+            entry.conn_count = entry.conn_count.saturating_add(conns);
+        }
+
+        for (summary, map) in summaries.iter_mut().zip(app_maps.into_iter()) {
+            let mut apps: Vec<AiDomainAppTraffic> = map.into_values().collect();
+            apps.sort_by(|a, b| (b.up_bytes + b.down_bytes).cmp(&(a.up_bytes + a.down_bytes)));
+            summary.apps = apps;
+        }
+        Ok(summaries)
     }
 
     pub fn clear_traffic_history(&mut self) -> Result<(), String> {

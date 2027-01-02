@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{
-    default_data_dir, AccentPreset, PanelStyle, ThemeMode, DEFAULT_DELAY_TEST_URL,
+    default_data_dir, AccentPreset, AiSettings, PanelStyle, ThemeMode, DEFAULT_DELAY_TEST_URL,
     DEFAULT_MIXED_PORT, DEFAULT_SAMPLE_INTERVAL_MS,
 };
 
@@ -42,6 +42,8 @@ pub struct AppSettings {
     pub skipped_update_version: Option<String>,
     pub external_controller_override: Option<String>,
     pub external_secret_override: Option<String>,
+    #[serde(default)]
+    pub ai: AiSettings,
 }
 
 impl Default for AppSettings {
@@ -70,6 +72,7 @@ impl Default for AppSettings {
             skipped_update_version: None,
             external_controller_override: None,
             external_secret_override: None,
+            ai: AiSettings::default(),
         }
     }
 }
@@ -180,5 +183,23 @@ mod tests {
         assert_eq!(fresh.ui_scale_pct, 100);
         assert!(fresh.ui_font.is_none());
         assert!(fresh.mono_font.is_none());
+        assert!(fresh.ai.enabled);
+        assert!(!fresh.ai.experimental_reconcile);
+        assert_eq!(fresh.ai.scan_interval_secs, 300);
+        assert_eq!(fresh.ai.hidden_scan_interval_secs, 1800);
+    }
+
+    #[test]
+    fn legacy_settings_preserve_existing_fields_and_default_ai() {
+        let s: AppSettings = serde_json::from_str(
+            r#"{"sample_interval_ms":2000,"mixed_port":17897,"theme_mode":"dark","custom_unknown":1}"#,
+        )
+        .expect("deserialize legacy settings");
+        assert_eq!(s.sample_interval_ms, 2000);
+        assert_eq!(s.mixed_port, 17897);
+        assert_eq!(s.theme_mode, ThemeMode::Dark);
+        assert!(s.ai.enabled);
+        assert!(s.ai.custom_domains.is_empty());
+        assert!(!s.ai.paused_after_clear);
     }
 }
